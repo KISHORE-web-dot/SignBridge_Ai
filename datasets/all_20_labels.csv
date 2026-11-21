@@ -1,0 +1,21 @@
+stage,label,data_status
+Stage 1,OPEN_PALM,synthetic placeholder; replace with real webcam samples
+Stage 1,CLOSED_FIST,synthetic placeholder; replace with real webcam samples
+Stage 1,THUMB_UP,synthetic placeholder; replace with real webcam samples
+Stage 1,THUMB_DOWN,synthetic placeholder; replace with real webcam samples
+Stage 1,ONE,synthetic placeholder; replace with real webcam samples
+Stage 1,TWO,synthetic placeholder; replace with real webcam samples
+Stage 1,THREE,synthetic placeholder; replace with real webcam samples
+Stage 1,FOUR,synthetic placeholder; replace with real webcam samples
+Stage 1,OK_SIGN,synthetic placeholder; replace with real webcam samples
+Stage 1,POINTING,synthetic placeholder; replace with real webcam samples
+Stage 2,HELLO,label list only; collect and validate genuine ISL examples
+Stage 2,THANK_YOU,label list only; collect and validate genuine ISL examples
+Stage 2,PLEASE,label list only; collect and validate genuine ISL examples
+Stage 2,SORRY,label list only; collect and validate genuine ISL examples
+Stage 2,YES,label list only; collect and validate genuine ISL examples
+Stage 2,NO,label list only; collect and validate genuine ISL examples
+Stage 2,HELP,label list only; collect and validate genuine ISL examples
+Stage 2,WATER,label list only; collect and validate genuine ISL examples
+Stage 2,FOOD,label list only; collect and validate genuine ISL examples
+Stage 2,STOP,label list only; collect and validate genuine ISL examples

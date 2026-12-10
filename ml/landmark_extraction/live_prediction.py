@@ -1,40 +1,44 @@
-
 import cv2
 import mediapipe as mp
-import joblib
 import pandas as pd
+import joblib
 
 from pathlib import Path
+from collections import deque, Counter
 
-# --------------------------------
-# 1. Project paths
-# --------------------------------
+
+# ==========================================
+# 1. PROJECT PATHS
+# ==========================================
 
 ROOT = Path(__file__).resolve().parents[2]
 
-MODEL_PATH = ROOT / "ml" / "models" / "random_forest_model.pkl"
+MODEL_PATH = ROOT / "ml" / "models" / "real_hand_pose_model.pkl"
 
-# --------------------------------
-# 2. Load trained model
-# --------------------------------
 
-if not MODEL_PATH.exists():
-    raise FileNotFoundError(
-        f"Model not found: {MODEL_PATH}"
-    )
+# ==========================================
+# 2. LOAD TRAINED MODEL
+# ==========================================
 
 model = joblib.load(MODEL_PATH)
 
-print("Random Forest model loaded successfully!")
+print("Real hand pose model loaded successfully!")
 
-# Feature names must match the training dataset.
+
+# ==========================================
+# 3. FEATURE NAMES
+# ==========================================
+
 FEATURE_COLUMNS = [
-    f"f{i:02d}" for i in range(63)
+    f"{axis}{i}"
+    for i in range(21)
+    for axis in ["x", "y", "z"]
 ]
 
-# --------------------------------
-# 3. Initialize MediaPipe
-# --------------------------------
+
+# ==========================================
+# 4. MEDIAPIPE INITIALIZATION
+# ==========================================
 
 mp_hands = mp.solutions.hands
 mp_drawing = mp.solutions.drawing_utils
@@ -46,112 +50,190 @@ hands = mp_hands.Hands(
     min_tracking_confidence=0.7
 )
 
-# --------------------------------
-# 4. Open webcam
-# --------------------------------
+
+# ==========================================
+# 5. PREDICTION SETTINGS
+# ==========================================
+
+prediction_history = deque(maxlen=10)
+
+CONFIDENCE_THRESHOLD = 0.40
+MINIMUM_VOTES = 4
+
+
+# ==========================================
+# 6. WEBCAM INITIALIZATION
+# ==========================================
 
 cap = cv2.VideoCapture(0)
 
 if not cap.isOpened():
-    raise RuntimeError("Cannot access webcam!")
+    print("Error: Webcam could not be opened.")
+    hands.close()
+    raise SystemExit
+
 
 print("Webcam started!")
 print("Press Q to quit.")
 
-# --------------------------------
-# 5. Live prediction loop
-# --------------------------------
 
-while cap.isOpened():
+# ==========================================
+# 7. REAL-TIME PREDICTION
+# ==========================================
 
-    success, frame = cap.read()
+try:
 
-    if not success:
-        print("Unable to read webcam frame.")
-        break
+    while cap.isOpened():
 
-    frame = cv2.flip(frame, 1)
+        success, frame = cap.read()
 
-    rgb_frame = cv2.cvtColor(
-        frame,
-        cv2.COLOR_BGR2RGB
-    )
+        if not success:
+            print("Unable to read webcam frame.")
+            break
 
-    results = hands.process(rgb_frame)
+        # Mirror webcam
+        frame = cv2.flip(frame, 1)
 
-    prediction_text = "No hand detected"
-
-    if results.multi_hand_landmarks:
-
-        hand_landmarks = results.multi_hand_landmarks[0]
-
-        # Draw hand landmarks
-        mp_drawing.draw_landmarks(
+        # Convert BGR to RGB
+        rgb_frame = cv2.cvtColor(
             frame,
-            hand_landmarks,
-            mp_hands.HAND_CONNECTIONS
+            cv2.COLOR_BGR2RGB
         )
 
-        # Extract 21 landmarks × 3 coordinates
-        features = []
+        # Detect hand landmarks
+        results = hands.process(rgb_frame)
 
-        for landmark in hand_landmarks.landmark:
+        display_label = "No Hand Detected"
+        display_confidence = 0.0
 
-            features.extend([
-                landmark.x,
-                landmark.y,
-                landmark.z
-            ])
+        if results.multi_hand_landmarks:
 
-        # Convert to DataFrame
-        input_data = pd.DataFrame(
-            [features],
-            columns=FEATURE_COLUMNS
+            for hand_landmarks in results.multi_hand_landmarks:
+
+                # Draw hand landmarks
+                mp_drawing.draw_landmarks(
+                    frame,
+                    hand_landmarks,
+                    mp_hands.HAND_CONNECTIONS
+                )
+
+                # Extract 63 features
+                features = []
+
+                for landmark in hand_landmarks.landmark:
+
+                    features.extend([
+                        landmark.x,
+                        landmark.y,
+                        landmark.z
+                    ])
+
+                # Prepare input
+                input_data = pd.DataFrame(
+                    [features],
+                    columns=FEATURE_COLUMNS
+                )
+
+                # Predict probabilities
+                probabilities = model.predict_proba(input_data)[0]
+
+                # Get highest probability
+                best_index = probabilities.argmax()
+
+                predicted_label = model.classes_[best_index]
+
+                confidence = probabilities[best_index]
+                print(
+                  f"Prediction: {predicted_label} | "
+                  f"Confidence: {confidence:.2f}"
+                    )
+
+                # Store prediction
+                prediction_history.append(
+                    (predicted_label, confidence)
+                )
+
+                # Count recent predictions
+                label_counts = Counter(
+                    label for label, conf in prediction_history
+                )
+
+                most_common_label, vote_count = (
+                    label_counts.most_common(1)[0]
+                )
+
+                # Calculate average confidence for selected label
+                label_confidences = [
+                    conf
+                    for label, conf in prediction_history
+                    if label == most_common_label
+                ]
+
+                average_confidence = sum(
+                    label_confidences
+                ) / len(label_confidences)
+
+                # Accept only stable predictions
+                if (
+                    vote_count >= MINIMUM_VOTES
+                    and average_confidence >= CONFIDENCE_THRESHOLD
+                ):
+
+                    display_label = most_common_label
+
+                    display_confidence = average_confidence
+
+                else:
+
+                    display_label = "Uncertain"
+
+                    display_confidence = average_confidence
+
+        else:
+
+            # Clear old predictions when no hand is detected
+            prediction_history.clear()
+
+        # ==========================================
+        # 8. DISPLAY RESULTS
+        # ==========================================
+
+        cv2.putText(
+            frame,
+            f"Prediction: {display_label}",
+            (20, 50),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.9,
+            (0, 255, 0),
+            2
         )
 
-        # Predict
-        prediction = model.predict(input_data)[0]
+        cv2.putText(
+            frame,
+            f"Confidence: {display_confidence * 100:.1f}%",
+            (20, 90),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (255, 255, 0),
+            2
+        )
 
-        prediction_text = str(prediction)
+        cv2.imshow(
+            "SignBridge AI - Live Recognition",
+            frame
+        )
 
-    # --------------------------------
-    # 6. Display result
-    # --------------------------------
+        # Press Q to quit
+        if cv2.waitKey(1) & 0xFF == ord("q"):
+            break
 
-    cv2.putText(
-        frame,
-        f"TEST ONLY: {prediction_text}",
-        (20, 40),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.8,
-        (0, 255, 0),
-        2
-    )
 
-    cv2.putText(
-        frame,
-        "Synthetic model - predictions are not valid",
-        (20, 75),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.5,
-        (0, 0, 255),
-        1
-    )
+finally:
 
-    cv2.imshow(
-        "SignBridge AI - Live Prediction",
-        frame
-    )
+    cap.release()
 
-    if cv2.waitKey(1) & 0xFF == ord('q'):
-        break
+    hands.close()
 
-# --------------------------------
-# 7. Release resources
-# --------------------------------
+    cv2.destroyAllWindows()
 
-cap.release()
-hands.close()
-cv2.destroyAllWindows()
-
-print("Webcam closed.")
+    print("Webcam stopped.")

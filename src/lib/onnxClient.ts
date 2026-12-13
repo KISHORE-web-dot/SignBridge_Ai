@@ -1,6 +1,7 @@
 import * as ort from 'onnxruntime-web';
 import {
   normalizeStage1Landmarks,
+  ONNX_MODEL_FILES,
   packStage2Sequence,
   softmaxAndRank,
   STAGE2_FEATURES_PER_FRAME,
@@ -16,11 +17,6 @@ import type {
 
 ort.env.wasm.wasmPaths = '/ort/';
 ort.env.wasm.numThreads = 1;
-
-const STAGE1_MODEL_FILE = 'stage1_hand_pose_mlp.onnx';
-const STAGE1_DATA_FILE = 'stage1_hand_pose_mlp.onnx.data';
-const STAGE2_MODEL_FILE = 'stage2_isl_bigru.onnx';
-const STAGE2_DATA_FILE = 'stage2_isl_bigru.onnx.data';
 
 let metadataCache: ModelsMetadata | null = null;
 let metadataPromise: Promise<ModelsMetadata> | null = null;
@@ -53,7 +49,7 @@ export async function getBrowserModelsMetadata(): Promise<ModelsMetadata> {
   if (metadataCache) return metadataCache;
   if (!metadataPromise) {
     metadataPromise = (async () => {
-      const res = await fetch('/models/models_metadata.json');
+      const res = await fetch(`/models/${ONNX_MODEL_FILES.metadata}`);
       if (!res.ok) {
         throw new Error(`Failed to fetch models_metadata.json (${res.status})`);
       }
@@ -150,8 +146,8 @@ export async function ensureBrowserStage1(): Promise<BrowserSlot> {
     stage1Promise = (async () => {
       const meta = await getBrowserModelsMetadata();
       const slot = await createBrowserSlot(
-        STAGE1_MODEL_FILE,
-        STAGE1_DATA_FILE,
+        ONNX_MODEL_FILES.stage1Model,
+        ONNX_MODEL_FILES.stage1Data,
         meta.stage1.classes.length
       );
       if (slot.status.ready) stage1Slot = slot;
@@ -169,8 +165,8 @@ export async function ensureBrowserStage2(): Promise<BrowserSlot> {
     stage2Promise = (async () => {
       const meta = await getBrowserModelsMetadata();
       const slot = await createBrowserSlot(
-        STAGE2_MODEL_FILE,
-        STAGE2_DATA_FILE,
+        ONNX_MODEL_FILES.stage2Model,
+        ONNX_MODEL_FILES.stage2Data,
         meta.stage2.classes.length
       );
       if (slot.status.ready) stage2Slot = slot;
@@ -224,7 +220,7 @@ export async function predictStage1BrowserOnnx(features: number[]): Promise<Pred
     predictedLabel: top.label,
     confidence: top.probability,
     probabilities: ranked,
-    modelId: `${STAGE1_MODEL_FILE} (ort-web)`,
+    modelId: `${ONNX_MODEL_FILES.stage1Model} (ort-web)`,
     inferenceMs: Number((performance.now() - start).toFixed(2)),
   };
 }
@@ -263,7 +259,7 @@ export async function predictStage2BrowserOnnx(
     confidence: top.probability,
     top5,
     framesUsed: length,
-    modelId: `${STAGE2_MODEL_FILE} (ort-web)`,
+    modelId: `${ONNX_MODEL_FILES.stage2Model} (ort-web)`,
     inferenceMs: Number((performance.now() - start).toFixed(2)),
   };
 }

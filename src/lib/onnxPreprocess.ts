@@ -20,6 +20,14 @@ export const STAGE1_FEATURE_COUNT = 63;
 export const STAGE2_MAX_FRAMES = 48;
 export const STAGE2_FEATURES_PER_FRAME = 225;
 
+export const ONNX_MODEL_FILES = {
+  metadata: 'models_metadata.json',
+  stage1Model: 'stage1_hand_pose_mlp.onnx',
+  stage1Data: 'stage1_hand_pose_mlp.onnx.data',
+  stage2Model: 'stage2_isl_bigru.onnx',
+  stage2Data: 'stage2_isl_bigru.onnx.data',
+} as const;
+
 /**
  * Normalizes 21 3D hand landmarks (63 floats) using wrist origin (idx 0)
  * and palm scale (Euclidean distance from wrist idx 0 to middle MCP idx 9).

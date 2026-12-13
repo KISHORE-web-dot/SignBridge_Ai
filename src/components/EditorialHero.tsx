@@ -45,7 +45,7 @@ const MEDIA_OPTIONS: MediaOption[] = [
     id: 'live',
     label: 'Live 21-Point',
     alt: 'Interactive 21-point 3D hand landmark recognition viewport',
-    caption: 'Live MediaPipe Skeleton · Real-time Random Forest landmark classification',
+    caption: 'Live MediaPipe Skeleton · Real-time Stage 1 ONNX MLP & Random Forest classification',
   },
 ];
 
@@ -86,7 +86,9 @@ export function EditorialHero({
         if (cancelled || res.samples.length === 0) return;
         const sample = res.samples[0];
         setSampleLandmarks(featuresToLandmarks(sample.features));
-        const pred = await predictApi(sample.features);
+        const pred = await predictApi(sample.features, 'onnx').catch(() =>
+          predictApi(sample.features, 'rf')
+        );
         if (!cancelled) setSamplePrediction(pred);
       })
       .catch(() => {});

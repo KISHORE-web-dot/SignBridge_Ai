@@ -707,7 +707,10 @@ export function Stage2IslTab({
                 onChange={(e) => setLabel(e.target.value)}
                 className="w-full px-2.5 py-2 text-xs font-mono bg-[#EFECE6]/60 border border-[#122620]/20 rounded-[2px] focus:outline-none focus:border-[#122620]"
               >
-                {STAGE2_CANDIDATE_LABELS.map((lbl) => (
+                {[
+                  ...STAGE2_CANDIDATE_LABELS,
+                  ...stage2Classes.filter((cls) => !STAGE2_CANDIDATE_LABELS.includes(cls)),
+                ].map((lbl) => (
                   <option key={lbl} value={lbl}>
                     {lbl}
                   </option>

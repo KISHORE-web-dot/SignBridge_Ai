@@ -3,6 +3,7 @@ import path from 'node:path';
 import * as ort from 'onnxruntime-node';
 import {
   normalizeStage1Landmarks,
+  ONNX_MODEL_FILES,
   packStage2Sequence,
   softmaxAndRank,
   STAGE2_FEATURES_PER_FRAME,
@@ -20,11 +21,6 @@ interface LoadedSlot {
   session: ort.InferenceSession | null;
   status: OnnxModelSlotStatus;
 }
-
-const STAGE1_MODEL_FILE = 'stage1_hand_pose_mlp.onnx';
-const STAGE1_DATA_FILE = 'stage1_hand_pose_mlp.onnx.data';
-const STAGE2_MODEL_FILE = 'stage2_isl_bigru.onnx';
-const STAGE2_DATA_FILE = 'stage2_isl_bigru.onnx.data';
 
 async function fileExists(targetPath: string): Promise<boolean> {
   try {
@@ -48,8 +44,8 @@ export class OnnxInferenceManager {
       session: null,
       status: {
         ready: false,
-        modelFile: STAGE1_MODEL_FILE,
-        externalDataFile: STAGE1_DATA_FILE,
+        modelFile: ONNX_MODEL_FILES.stage1Model,
+        externalDataFile: ONNX_MODEL_FILES.stage1Data,
         externalDataPresent: false,
         classesCount: 0,
         error: 'Not initialized yet',
@@ -59,8 +55,8 @@ export class OnnxInferenceManager {
       session: null,
       status: {
         ready: false,
-        modelFile: STAGE2_MODEL_FILE,
-        externalDataFile: STAGE2_DATA_FILE,
+        modelFile: ONNX_MODEL_FILES.stage2Model,
+        externalDataFile: ONNX_MODEL_FILES.stage2Data,
         externalDataPresent: false,
         classesCount: 0,
         error: 'Not initialized yet',
@@ -136,7 +132,7 @@ export class OnnxInferenceManager {
   }
 
   private async initializeInternal(): Promise<void> {
-    const metadataPath = path.join(this.modelsDir, 'models_metadata.json');
+    const metadataPath = path.join(this.modelsDir, ONNX_MODEL_FILES.metadata);
     try {
       const raw = await fs.readFile(metadataPath, 'utf-8');
       this.metadata = JSON.parse(raw) as ModelsMetadata;
@@ -149,8 +145,16 @@ export class OnnxInferenceManager {
     }
 
     const [s1, s2] = await Promise.all([
-      this.loadSlot(STAGE1_MODEL_FILE, STAGE1_DATA_FILE, this.metadata.stage1.classes.length),
-      this.loadSlot(STAGE2_MODEL_FILE, STAGE2_DATA_FILE, this.metadata.stage2.classes.length),
+      this.loadSlot(
+        ONNX_MODEL_FILES.stage1Model,
+        ONNX_MODEL_FILES.stage1Data,
+        this.metadata.stage1.classes.length
+      ),
+      this.loadSlot(
+        ONNX_MODEL_FILES.stage2Model,
+        ONNX_MODEL_FILES.stage2Data,
+        this.metadata.stage2.classes.length
+      ),
     ]);
 
     this.stage1Slot = s1;
@@ -218,7 +222,7 @@ export class OnnxInferenceManager {
       predictedLabel: top.label,
       confidence: top.probability,
       probabilities: ranked,
-      modelId: `${STAGE1_MODEL_FILE} (ort-node)`,
+      modelId: `${ONNX_MODEL_FILES.stage1Model} (ort-node)`,
       inferenceMs: Number((performance.now() - start).toFixed(2)),
     };
   }
@@ -260,7 +264,7 @@ export class OnnxInferenceManager {
       confidence: top.probability,
       top5,
       framesUsed: length,
-      modelId: `${STAGE2_MODEL_FILE} (ort-node)`,
+      modelId: `${ONNX_MODEL_FILES.stage2Model} (ort-node)`,
       inferenceMs: Number((performance.now() - start).toFixed(2)),
     };
   }

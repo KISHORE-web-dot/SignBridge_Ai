@@ -120,7 +120,7 @@ export default function App() {
           ? err.message
           : 'Unable to start webcam or initialize MediaPipe HandLandmarker.';
       setWebcamError(
-        `${msg} You can still test live Random Forest inference using Recorded Sample mode.`
+        `${msg} You can still test live Stage 1 ONNX / Random Forest inference using Recorded Sample mode.`
       );
       stopWebcam();
     } finally {

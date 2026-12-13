@@ -46,9 +46,26 @@ export function parseCsvText(raw: string): ParsedCsv {
   return { headers, rows };
 }
 
+const NUMERIC_LITERAL_RE = /^-?\d+(\.\d+)?([eE][+-]?\d+)?$/;
+const FORMULA_TRIGGER_RE = /^[=+\-@\t\r]/;
+
+export function sanitizeCsvString(raw: string): string {
+  // Strip NUL and non-printable ASCII control chars except tab/newline
+  const cleaned = raw.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
+  if (cleaned === '') return '';
+  if (NUMERIC_LITERAL_RE.test(cleaned)) {
+    return cleaned;
+  }
+  const trimmedStart = cleaned.replace(/^[\s\u00A0]+/, '');
+  if (FORMULA_TRIGGER_RE.test(cleaned) || FORMULA_TRIGGER_RE.test(trimmedStart)) {
+    return `'${cleaned}`;
+  }
+  return cleaned;
+}
+
 export function escapeCsvCell(value: string | number): string {
-  const str = String(value);
-  if (str.includes(',') || str.includes('"') || str.includes('\n')) {
+  const str = typeof value === 'number' ? String(value) : sanitizeCsvString(String(value));
+  if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
     return `"${str.replace(/"/g, '""')}"`;
   }
   return str;

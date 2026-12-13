@@ -5,6 +5,8 @@ import { buildStage2FrameFeatures } from './onnxPreprocess';
 let visionPromise: ReturnType<typeof FilesetResolver.forVisionTasks> | null = null;
 let landmarkerInstance: HandLandmarker | null = null;
 let landmarkerPromise: Promise<HandLandmarker> | null = null;
+let imageLandmarkerInstance: HandLandmarker | null = null;
+let imageLandmarkerPromise: Promise<HandLandmarker> | null = null;
 let poseLandmarkerInstance: PoseLandmarker | null = null;
 let poseLandmarkerPromise: Promise<PoseLandmarker> | null = null;
 
@@ -45,6 +47,52 @@ export async function getHandLandmarker(): Promise<HandLandmarker> {
     });
   }
   return landmarkerPromise;
+}
+
+export async function getImageHandLandmarker(): Promise<HandLandmarker> {
+  if (imageLandmarkerInstance) return imageLandmarkerInstance;
+  if (!imageLandmarkerPromise) {
+    imageLandmarkerPromise = (async () => {
+      const vision = await getVisionFileset();
+      const modelAssetPath =
+        'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+      try {
+        const landmarker = await HandLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath, delegate: 'GPU' },
+          runningMode: 'IMAGE',
+          numHands: 1,
+          minHandDetectionConfidence: 0.5,
+          minHandPresenceConfidence: 0.5,
+        });
+        imageLandmarkerInstance = landmarker;
+        return landmarker;
+      } catch {
+        const landmarker = await HandLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath, delegate: 'CPU' },
+          runningMode: 'IMAGE',
+          numHands: 1,
+          minHandDetectionConfidence: 0.5,
+          minHandPresenceConfidence: 0.5,
+        });
+        imageLandmarkerInstance = landmarker;
+        return landmarker;
+      }
+    })().catch((err) => {
+      imageLandmarkerPromise = null;
+      throw err;
+    });
+  }
+  return imageLandmarkerPromise;
+}
+
+export async function detectHandInImage(
+  imageEl: HTMLImageElement
+): Promise<Landmark3D[] | null> {
+  const landmarker = await getImageHandLandmarker();
+  const result = landmarker.detect(imageEl);
+  const first = result.landmarks?.[0];
+  if (!first || first.length < 21) return null;
+  return first.map((pt) => ({ x: pt.x, y: pt.y, z: pt.z }));
 }
 
 export async function getPoseLandmarker(): Promise<PoseLandmarker> {

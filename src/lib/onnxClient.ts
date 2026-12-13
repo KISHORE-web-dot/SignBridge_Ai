@@ -238,6 +238,8 @@ export async function predictStage2BrowserOnnx(
   const featuresPerFrame = meta.stage2.features_per_frame ?? STAGE2_FEATURES_PER_FRAME;
   const { sequenceData, length } = packStage2Sequence(frames, maxFrames, featuresPerFrame);
 
+  const seqInputName = slot.session.inputNames[0] ?? 'sequence';
+  const lenInputName = slot.session.inputNames[1] ?? 'lengths';
   const sequenceTensor = new ort.Tensor('float32', sequenceData, [
     1,
     maxFrames,
@@ -246,8 +248,8 @@ export async function predictStage2BrowserOnnx(
   const lengthsTensor = new ort.Tensor('int64', BigInt64Array.from([BigInt(length)]), [1]);
 
   const outputs = await slot.session.run({
-    sequence: sequenceTensor,
-    lengths: lengthsTensor,
+    [seqInputName]: sequenceTensor,
+    [lenInputName]: lengthsTensor,
   });
   const outputName = slot.session.outputNames[0] ?? 'logits';
   const logitsTensor = outputs[outputName];

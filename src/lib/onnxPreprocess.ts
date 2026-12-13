@@ -89,9 +89,36 @@ export function buildStage2FrameFeatures(
   return out;
 }
 
+const STAGE2_LEFT_SHOULDER_IDX = 42 + 11; // pose landmark 11 -> index 53 (offset 159)
+const STAGE2_RIGHT_SHOULDER_IDX = 42 + 12; // pose landmark 12 -> index 54 (offset 162)
+
+function isLandmarkPresent(frame: number[], landmarkIdx: number): boolean {
+  const base = landmarkIdx * 3;
+  const x = frame[base];
+  const y = frame[base + 1];
+  const z = frame[base + 2];
+  return (
+    Number.isFinite(x) &&
+    Number.isFinite(y) &&
+    Number.isFinite(z) &&
+    (x !== 0 || y !== 0 || z !== 0)
+  );
+}
+
+function medianValue(values: number[], fallback: number): number {
+  if (values.length === 0) return fallback;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0
+    ? (sorted[mid - 1] + sorted[mid]) * 0.5
+    : sorted[mid];
+}
+
 /**
- * Packs a temporal sequence of 225-feature frames into a fixed [1, maxFrames, featuresPerFrame]
- * Float32Array buffer (taking the most recent maxFrames if longer, zero-padding if shorter).
+ * Normalizes and packs a temporal sequence of 225-feature holistic frames
+ * ([left_hand(21), right_hand(21), pose(33)]) into [1, maxFrames, featuresPerFrame].
+ * Matches Kaggle training: centers valid landmarks around shoulder midpoint (pose 11 & 12),
+ * scales by median shoulder span (fallback 0.25), and preserves absent (0,0,0) landmarks.
  */
 export function packStage2Sequence(
   frames: number[][],
@@ -104,6 +131,11 @@ export function packStage2Sequence(
 
   const sliced = frames.length > maxFrames ? frames.slice(-maxFrames) : frames;
   const sequenceData = new Float32Array(maxFrames * featuresPerFrame);
+  const landmarkCount = Math.floor(featuresPerFrame / 3);
+
+  // Measure shoulder spans and centers per frame
+  const validSpans: number[] = [];
+  const frameCenters: Array<[number, number, number] | null> = new Array(sliced.length).fill(null);
 
   for (let t = 0; t < sliced.length; t++) {
     const frame = sliced[t];
@@ -112,10 +144,68 @@ export function packStage2Sequence(
         `Frame ${t} expected ${featuresPerFrame} features, received ${Array.isArray(frame) ? frame.length : 0}`
       );
     }
+
+    if (
+      isLandmarkPresent(frame, STAGE2_LEFT_SHOULDER_IDX) &&
+      isLandmarkPresent(frame, STAGE2_RIGHT_SHOULDER_IDX)
+    ) {
+      const lOff = STAGE2_LEFT_SHOULDER_IDX * 3;
+      const rOff = STAGE2_RIGHT_SHOULDER_IDX * 3;
+      const lx = frame[lOff];
+      const ly = frame[lOff + 1];
+      const lz = frame[lOff + 2];
+      const rx = frame[rOff];
+      const ry = frame[rOff + 1];
+      const rz = frame[rOff + 2];
+
+      const span = Math.hypot(lx - rx, ly - ry);
+      if (span > 1e-3) {
+        validSpans.push(span);
+      }
+      frameCenters[t] = [(lx + rx) * 0.5, (ly + ry) * 0.5, (lz + rz) * 0.5];
+    }
+  }
+
+  const rawMedianSpan = medianValue(validSpans, 0.25);
+  const scale = Math.max(rawMedianSpan, 1e-3);
+
+  // Detect if sequence is already shoulder-centered and scaled (e.g. pre-normalized input)
+  const validCenterList = frameCenters.filter((c): c is [number, number, number] => c !== null);
+  const meanCenter: [number, number, number] =
+    validCenterList.length > 0
+      ? [
+          validCenterList.reduce((s, c) => s + c[0], 0) / validCenterList.length,
+          validCenterList.reduce((s, c) => s + c[1], 0) / validCenterList.length,
+          validCenterList.reduce((s, c) => s + c[2], 0) / validCenterList.length,
+        ]
+      : [0.5, 0.5, 0];
+
+  const alreadyNormalized =
+    validCenterList.length > 0 &&
+    Math.hypot(meanCenter[0], meanCenter[1]) < 0.03 &&
+    Math.abs(rawMedianSpan - 1.0) < 0.12;
+
+  for (let t = 0; t < sliced.length; t++) {
+    const frame = sliced[t];
     const rowOffset = t * featuresPerFrame;
-    for (let f = 0; f < featuresPerFrame; f++) {
-      const val = frame[f];
-      sequenceData[rowOffset + f] = Number.isFinite(val) ? val : 0;
+    const center = frameCenters[t] ?? meanCenter;
+
+    for (let l = 0; l < landmarkCount; l++) {
+      const base = l * 3;
+      if (!isLandmarkPresent(frame, l)) {
+        // Keep missing hands / pose landmarks strictly zeroed
+        continue;
+      }
+
+      if (alreadyNormalized) {
+        sequenceData[rowOffset + base] = frame[base];
+        sequenceData[rowOffset + base + 1] = frame[base + 1];
+        sequenceData[rowOffset + base + 2] = frame[base + 2];
+      } else {
+        sequenceData[rowOffset + base] = (frame[base] - center[0]) / scale;
+        sequenceData[rowOffset + base + 1] = (frame[base + 1] - center[1]) / scale;
+        sequenceData[rowOffset + base + 2] = (frame[base + 2] - center[2]) / scale;
+      }
     }
   }
 

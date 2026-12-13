@@ -1,4 +1,5 @@
 import type {
+  AuthStatus,
   LabelInventoryItem,
   ModelEvaluation,
   OnnxRuntimeStatus,
@@ -9,6 +10,25 @@ import type {
   TrainRequestConfig,
   ValidationReport,
 } from '../types/signbridge';
+
+// Keep admin session token strictly in memory (never localStorage/sessionStorage)
+let adminToken: string | null = null;
+
+export function setAdminToken(token: string | null): void {
+  adminToken = token;
+}
+
+export function getAdminToken(): string | null {
+  return adminToken;
+}
+
+function withAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra ?? {}) };
+  if (adminToken) {
+    headers.Authorization = `Bearer ${adminToken}`;
+  }
+  return headers;
+}
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
@@ -23,6 +43,53 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     throw new Error(message);
   }
   return (await res.json()) as T;
+}
+
+export function fetchAuthStatusApi(): Promise<AuthStatus> {
+  return requestJson<AuthStatus>('/api/auth/status', {
+    headers: withAuthHeaders(),
+  });
+}
+
+export async function setupAdminApi(
+  passcode: string
+): Promise<{ authenticated: boolean; role: 'admin'; token: string }> {
+  const res = await requestJson<{ authenticated: boolean; role: 'admin'; token: string }>(
+    '/api/auth/setup',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passcode }),
+    }
+  );
+  setAdminToken(res.token);
+  return res;
+}
+
+export async function loginAdminApi(
+  passcode: string
+): Promise<{ authenticated: boolean; role: 'admin'; token: string }> {
+  const res = await requestJson<{ authenticated: boolean; role: 'admin'; token: string }>(
+    '/api/auth/login',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passcode }),
+    }
+  );
+  setAdminToken(res.token);
+  return res;
+}
+
+export async function logoutAdminApi(): Promise<void> {
+  try {
+    await requestJson('/api/auth/logout', {
+      method: 'POST',
+      headers: withAuthHeaders(),
+    });
+  } finally {
+    setAdminToken(null);
+  }
 }
 
 export function validateDatasetApi(dataset: 'real' | 'synthetic'): Promise<ValidationReport> {
@@ -60,7 +127,7 @@ export function saveSampleApi(
 }> {
   return requestJson('/api/dataset/samples', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: withAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ label, features }),
   });
 }
@@ -72,7 +139,7 @@ export function fetchModelStatusApi(): Promise<ModelEvaluation> {
 export function trainModelApi(config: TrainRequestConfig): Promise<ModelEvaluation> {
   return requestJson<ModelEvaluation>('/api/model/train', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: withAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(config),
   });
 }
@@ -113,7 +180,7 @@ export function addStage2ManifestApi(
 ): Promise<{ entry: Stage2ManifestRow }> {
   return requestJson('/api/stage2/manifest', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: withAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(row),
   });
 }
@@ -124,9 +191,17 @@ export async function downloadCsvApi(
 ): Promise<void> {
   const res = await fetch(`/api/dataset/export?dataset=${dataset}`, {
     credentials: 'same-origin',
+    headers: withAuthHeaders(),
   });
   if (!res.ok) {
-    throw new Error(`Export failed (${res.status})`);
+    let message = `Export failed (${res.status})`;
+    try {
+      const body = (await res.json()) as { error?: string };
+      if (body.error) message = body.error;
+    } catch {
+      // ignore non-json error body
+    }
+    throw new Error(message);
   }
   const contentType = res.headers.get('content-type') ?? '';
   const text = await res.text();

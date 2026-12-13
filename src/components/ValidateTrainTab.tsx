@@ -1,18 +1,35 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Download, Play, RefreshCw } from 'lucide-react';
 import { downloadCsvApi, trainModelApi, validateDatasetApi } from '../lib/api';
-import type { ModelEvaluation, TrainRequestConfig, ValidationReport } from '../types/signbridge';
+import type {
+  AuthStatus,
+  ModelEvaluation,
+  OnnxRuntimeStatus,
+  TrainRequestConfig,
+  ValidationReport,
+} from '../types/signbridge';
+import { AdminAccessBar } from './AdminAccessBar';
 
 interface ValidateTrainTabProps {
   modelEvaluation: ModelEvaluation | null;
   onModelTrained: (evalResult: ModelEvaluation) => void;
   refreshSignal: number;
+  nodeOnnxStatus?: OnnxRuntimeStatus | null;
+  browserOnnxStatus?: OnnxRuntimeStatus | null;
+  onRefreshOnnxStatus?: () => void;
+  authStatus: AuthStatus | null;
+  onAuthChanged: () => void;
 }
 
 export function ValidateTrainTab({
   modelEvaluation,
   onModelTrained,
   refreshSignal,
+  nodeOnnxStatus,
+  browserOnnxStatus,
+  onRefreshOnnxStatus,
+  authStatus,
+  onAuthChanged,
 }: ValidateTrainTabProps) {
   const [datasetKey, setDatasetKey] = useState<'real' | 'synthetic'>('real');
   const [validation, setValidation] = useState<ValidationReport | null>(null);
@@ -117,6 +134,7 @@ export function ValidateTrainTab({
           </button>
           <button
             type="button"
+            disabled={!authStatus?.authenticated}
             onClick={() => {
               const filename =
                 datasetKey === 'real'
@@ -127,7 +145,7 @@ export function ValidateTrainTab({
                 setValidationError(err instanceof Error ? err.message : 'Export failed')
               );
             }}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#122620] glass-surface rounded-[2px] hover:border-[#122620]/45 whitespace-nowrap cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#122620] glass-surface rounded-[2px] hover:border-[#122620]/45 disabled:opacity-45 whitespace-nowrap cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
             Download CSV
@@ -135,8 +153,17 @@ export function ValidateTrainTab({
         </div>
       </div>
 
+      <AdminAccessBar
+        authStatus={authStatus}
+        onAuthChanged={onAuthChanged}
+        actionScope="model retraining & CSV export"
+      />
+
       {validationError && (
-        <div className="glass-surface border-[#C84322]/40 text-[#C84322] rounded-sm px-4 py-3 text-xs">
+        <div
+          role="alert"
+          className="glass-surface border-[#C84322]/40 text-[#B53718] rounded-sm px-4 py-3 text-xs font-medium"
+        >
           {validationError}
         </div>
       )}
@@ -144,7 +171,7 @@ export function ValidateTrainTab({
       {validation && (
         <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
           <div className="glass-surface rounded-sm p-4">
-            <div className="text-xs text-[#122620]/60">Validation Status</div>
+            <div className="text-xs text-[#122620]/75">Validation Status</div>
             <div
               className={`text-xl font-semibold font-mono mt-1 ${
                 validation.passed ? 'text-[#122620]' : 'text-[#C84322]'
@@ -152,7 +179,7 @@ export function ValidateTrainTab({
             >
               {validation.passed ? 'PASSED' : 'FAILED'}
             </div>
-            <div className="text-[11px] text-[#122620]/60 mt-1">
+            <div className="text-[11px] text-[#122620]/75 mt-1">
               {validation.missingColumns.length === 0
                 ? 'All 63 features present'
                 : `${validation.missingColumns.length} missing columns`}
@@ -160,39 +187,39 @@ export function ValidateTrainTab({
           </div>
 
           <div className="glass-surface rounded-sm p-4">
-            <div className="text-xs text-[#122620]/60">Total Samples</div>
+            <div className="text-xs text-[#122620]/75">Total Samples</div>
             <div className="text-2xl font-semibold font-mono tabular-nums text-[#122620] mt-1">
               {validation.totalSamples.toLocaleString()}
             </div>
-            <div className="text-[11px] text-[#122620]/60 mt-1">
+            <div className="text-[11px] text-[#122620]/75 mt-1">
               {validation.totalColumns} columns · {validation.classDistribution.length} classes
             </div>
           </div>
 
           <div className="glass-surface rounded-sm p-4">
-            <div className="text-xs text-[#122620]/60">Missing / Invalid</div>
+            <div className="text-xs text-[#122620]/75">Missing / Invalid</div>
             <div className="text-2xl font-semibold font-mono tabular-nums text-[#122620] mt-1">
               {validation.missingValues + validation.nonNumericValues + validation.infiniteValues}
             </div>
-            <div className="text-[11px] text-[#122620]/60 mt-1">
+            <div className="text-[11px] text-[#122620]/75 mt-1">
               NaN: {validation.nonNumericValues} · Inf: {validation.infiniteValues}
             </div>
           </div>
 
           <div className="glass-surface rounded-sm p-4">
-            <div className="text-xs text-[#122620]/60">Outside [0, 1]</div>
+            <div className="text-xs text-[#122620]/75">Outside [0, 1]</div>
             <div className="text-2xl font-semibold font-mono tabular-nums text-[#122620] mt-1">
               {validation.outsideUnitRange.toLocaleString()}
             </div>
-            <div className="text-[11px] text-[#122620]/60 mt-1">Includes signed Z depth</div>
+            <div className="text-[11px] text-[#122620]/75 mt-1">Includes signed Z depth</div>
           </div>
 
           <div className="glass-surface rounded-sm p-4">
-            <div className="text-xs text-[#122620]/60">Exact Duplicates</div>
+            <div className="text-xs text-[#122620]/75">Exact Duplicates</div>
             <div className="text-2xl font-semibold font-mono tabular-nums text-[#122620] mt-1">
               {validation.duplicateRows.toLocaleString()}
             </div>
-            <div className="text-[11px] text-[#122620]/60 mt-1">Row-level equality check</div>
+            <div className="text-[11px] text-[#122620]/75 mt-1">Row-level equality check</div>
           </div>
         </div>
       )}
@@ -205,6 +232,133 @@ export function ValidateTrainTab({
             </p>
           ))}
         </div>
+      )}
+
+      {(nodeOnnxStatus || browserOnnxStatus) && (
+        <section className="glass-surface rounded-sm p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-[#122620]">
+                Trained ONNX Neural Models (Kaggle Exports)
+              </h2>
+              <p className="text-xs text-[#122620]/65 mt-0.5">
+                Runtime verification across <span className="font-mono">public/models/</span> for
+                Node Express API (<span className="font-mono">onnxruntime-node</span>) and
+                in-browser WASM (<span className="font-mono">onnxruntime-web</span>).
+              </p>
+            </div>
+            {onRefreshOnnxStatus && (
+              <button
+                type="button"
+                onClick={onRefreshOnnxStatus}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#122620] border border-[#122620]/20 rounded-[2px] hover:border-[#122620]/50 cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Recheck ONNX
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+            <div className="border border-[#122620]/14 rounded-[2px] p-4 bg-[#EFECE6]/55 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-mono font-semibold text-[#122620]">
+                  stage1_hand_pose_mlp.onnx
+                </span>
+                <span className="font-mono tabular-nums text-[#122620]">
+                  {(
+                    ((nodeOnnxStatus?.stage1.testAccuracy ??
+                      browserOnnxStatus?.stage1.testAccuracy ??
+                      0.9977) * 100)
+                  ).toFixed(2)}
+                  % Test Acc
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-[#122620]/70">
+                <span>
+                  Classes: <strong className="text-[#122620]">10 static poses</strong>
+                </span>
+                <span>
+                  Node API:{' '}
+                  <strong
+                    className={
+                      nodeOnnxStatus?.stage1.ready ? 'text-[#122620]' : 'text-[#C84322]'
+                    }
+                  >
+                    {nodeOnnxStatus?.stage1.ready ? 'Ready' : 'Weights missing'}
+                  </strong>
+                </span>
+                <span>
+                  Browser WASM:{' '}
+                  <strong
+                    className={
+                      browserOnnxStatus?.stage1.ready ? 'text-[#122620]' : 'text-[#C84322]'
+                    }
+                  >
+                    {browserOnnxStatus?.stage1.ready ? 'Ready' : 'Weights missing'}
+                  </strong>
+                </span>
+              </div>
+              {(nodeOnnxStatus?.stage1.error || browserOnnxStatus?.stage1.error) && (
+                <p className="text-[11px] text-[#C84322] leading-relaxed">
+                  {nodeOnnxStatus?.stage1.error || browserOnnxStatus?.stage1.error}
+                </p>
+              )}
+            </div>
+
+            <div className="border border-[#122620]/14 rounded-[2px] p-4 bg-[#EFECE6]/55 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-mono font-semibold text-[#122620]">
+                  stage2_isl_bigru.onnx
+                </span>
+                <span className="font-mono tabular-nums text-[#122620]">
+                  {(
+                    ((nodeOnnxStatus?.stage2.testTop1Accuracy ??
+                      browserOnnxStatus?.stage2.testTop1Accuracy ??
+                      0.888) * 100)
+                  ).toFixed(1)}
+                  % Top-1 ·{' '}
+                  {(
+                    ((nodeOnnxStatus?.stage2.testTop5Accuracy ??
+                      browserOnnxStatus?.stage2.testTop5Accuracy ??
+                      0.9643) * 100)
+                  ).toFixed(1)}
+                  % Top-5
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-[#122620]/70">
+                <span>
+                  Classes: <strong className="text-[#122620]">262 ISL signs</strong>
+                </span>
+                <span>
+                  Node API:{' '}
+                  <strong
+                    className={
+                      nodeOnnxStatus?.stage2.ready ? 'text-[#122620]' : 'text-[#C84322]'
+                    }
+                  >
+                    {nodeOnnxStatus?.stage2.ready ? 'Ready' : 'Weights missing'}
+                  </strong>
+                </span>
+                <span>
+                  Browser WASM:{' '}
+                  <strong
+                    className={
+                      browserOnnxStatus?.stage2.ready ? 'text-[#122620]' : 'text-[#C84322]'
+                    }
+                  >
+                    {browserOnnxStatus?.stage2.ready ? 'Ready' : 'Weights missing'}
+                  </strong>
+                </span>
+              </div>
+              {(nodeOnnxStatus?.stage2.error || browserOnnxStatus?.stage2.error) && (
+                <p className="text-[11px] text-[#C84322] leading-relaxed">
+                  {nodeOnnxStatus?.stage2.error || browserOnnxStatus?.stage2.error}
+                </p>
+              )}
+            </div>
+          </div>
+        </section>
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
@@ -238,9 +392,9 @@ export function ValidateTrainTab({
         <section className="glass-surface rounded-sm p-6 space-y-5">
           <div>
             <h2 className="text-sm font-semibold text-[#122620]">Random Forest Classifier</h2>
-            <p className="text-xs text-[#122620]/68 mt-1.5 leading-relaxed">
-              Train an in-process Random Forest with stratified hold-out split and Gini impurity
-              splitting. Newly trained models immediately serve Live Recognition.
+            <p className="text-xs text-[#122620]/78 mt-1.5 leading-relaxed">
+              Trains on wrist-centered, palm-scaled 3D landmarks with burst-grouped temporal
+              hold-out splitting on webcam sequences to prevent frame leakage.
             </p>
           </div>
 
@@ -352,9 +506,9 @@ export function ValidateTrainTab({
 
           <button
             type="button"
-            disabled={training}
+            disabled={training || !authStatus?.authenticated}
             onClick={() => void handleTrain()}
-            className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 text-xs font-medium text-[#EFECE6] bg-[#C84322] rounded-[2px] hover:bg-[#AE371A] disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+            className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 text-xs font-medium text-[#EFECE6] bg-[#C84322] rounded-[2px] hover:bg-[#AE371A] disabled:opacity-45 transition-colors whitespace-nowrap cursor-pointer"
           >
             <Play className="w-3.5 h-3.5" />
             {training
@@ -363,24 +517,39 @@ export function ValidateTrainTab({
           </button>
 
           {modelEvaluation && (
-            <div className="pt-4 border-t border-[#122620]/12 grid grid-cols-3 gap-3 text-xs">
-              <div>
-                <div className="text-[#122620]/60">Test Accuracy</div>
-                <div className="text-lg font-mono font-semibold tabular-nums text-[#122620] mt-0.5">
-                  {(modelEvaluation.accuracy * 100).toFixed(2)}%
+            <div className="pt-4 border-t border-[#122620]/12 space-y-3 text-xs">
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <div className="text-[#122620]/75">Test Accuracy</div>
+                  <div className="text-lg font-mono font-semibold tabular-nums text-[#122620] mt-0.5">
+                    {(modelEvaluation.accuracy * 100).toFixed(2)}%
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[#122620]/75">Macro / Weighted F1</div>
+                  <div className="text-lg font-mono font-semibold tabular-nums text-[#122620] mt-0.5">
+                    {(modelEvaluation.macroAvg.f1Score * 100).toFixed(1)}% /{' '}
+                    {(modelEvaluation.weightedAvg.f1Score * 100).toFixed(1)}%
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[#122620]/75">Train / Test</div>
+                  <div className="text-sm font-mono tabular-nums text-[#122620] mt-1.5">
+                    {modelEvaluation.trainSamples} / {modelEvaluation.testSamples}
+                  </div>
                 </div>
               </div>
-              <div>
-                <div className="text-[#122620]/60">Weighted F1</div>
-                <div className="text-lg font-mono font-semibold tabular-nums text-[#122620] mt-0.5">
-                  {(modelEvaluation.weightedAvg.f1Score * 100).toFixed(2)}%
-                </div>
-              </div>
-              <div>
-                <div className="text-[#122620]/60">Train / Test</div>
-                <div className="text-sm font-mono tabular-nums text-[#122620] mt-1.5">
-                  {modelEvaluation.trainSamples} / {modelEvaluation.testSamples}
-                </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[#122620]/78 pt-1 border-t border-[#122620]/8">
+                <span>
+                  Split: {modelEvaluation.splitStrategy ?? 'stratified'}
+                  {modelEvaluation.burstCount ? ` (${modelEvaluation.burstCount} bursts)` : ''}
+                </span>
+                <span>
+                  {modelEvaluation.normalized ? 'Wrist/palm normalized' : 'Raw coords'}
+                  {typeof modelEvaluation.chronologicalAccuracy === 'number'
+                    ? ` · Chronological ${(modelEvaluation.chronologicalAccuracy * 100).toFixed(1)}%`
+                    : ''}
+                </span>
               </div>
             </div>
           )}

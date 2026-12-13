@@ -1,3 +1,4 @@
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
   readCsvFile,
@@ -15,6 +16,15 @@ export interface LoadedDataset {
   samples: SampleRecord[];
   rawRows: string[][];
 }
+
+interface DatasetCacheEntry {
+  mtimeMs: number;
+  size: number;
+  loaded: LoadedDataset;
+  validation?: ValidationReport;
+}
+
+const datasetCache = new Map<string, DatasetCacheEntry>();
 
 export function getDatasetMeta(rootDir: string, datasetKey: 'real' | 'synthetic') {
   if (datasetKey === 'synthetic') {
@@ -38,6 +48,12 @@ export async function loadDataset(
   datasetKey: 'real' | 'synthetic'
 ): Promise<LoadedDataset> {
   const meta = getDatasetMeta(rootDir, datasetKey);
+  const st = await fs.stat(meta.filePath);
+  const cached = datasetCache.get(meta.filePath);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return cached.loaded;
+  }
+
   const { headers, rows } = await readCsvFile(meta.filePath);
 
   const headerIndex = new Map<string, number>();
@@ -61,7 +77,7 @@ export async function loadDataset(
     samples.push({ id: i + 1, timestamp, label, features });
   }
 
-  return {
+  const loaded: LoadedDataset = {
     datasetKey: meta.datasetKey,
     fileName: meta.fileName,
     filePath: meta.filePath,
@@ -70,12 +86,27 @@ export async function loadDataset(
     samples,
     rawRows: rows,
   };
+
+  datasetCache.set(meta.filePath, { mtimeMs: st.mtimeMs, size: st.size, loaded });
+  return loaded;
 }
 
 export async function validateDataset(
   rootDir: string,
   datasetKey: 'real' | 'synthetic'
 ): Promise<ValidationReport> {
+  const meta = getDatasetMeta(rootDir, datasetKey);
+  const st = await fs.stat(meta.filePath);
+  const cachedBefore = datasetCache.get(meta.filePath);
+  if (
+    cachedBefore &&
+    cachedBefore.mtimeMs === st.mtimeMs &&
+    cachedBefore.size === st.size &&
+    cachedBefore.validation
+  ) {
+    return cachedBefore.validation;
+  }
+
   const loaded = await loadDataset(rootDir, datasetKey);
   const { headers, featureColumns, rawRows, samples, fileName } = loaded;
 
@@ -208,7 +239,7 @@ export async function validateDataset(
     infiniteValues === 0 &&
     totalSamples > 0;
 
-  return {
+  const report: ValidationReport = {
     datasetKey,
     fileName,
     totalSamples,
@@ -226,4 +257,11 @@ export async function validateDataset(
     warnings,
     validatedAt: new Date().toISOString(),
   };
+
+  const cacheEntry = datasetCache.get(meta.filePath);
+  if (cacheEntry && cacheEntry.mtimeMs === st.mtimeMs && cacheEntry.size === st.size) {
+    cacheEntry.validation = report;
+  }
+
+  return report;
 }

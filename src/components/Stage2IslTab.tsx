@@ -1,5 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { Camera, Download, Play, Plus, RotateCcw, Square } from 'lucide-react';
+import {
+  Camera,
+  Download,
+  Play,
+  Plus,
+  RotateCcw,
+  Square,
+  Trash2,
+  Undo2,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import {
   addStage2ManifestApi,
   downloadCsvApi,
@@ -13,13 +24,16 @@ import {
 } from '../lib/handTracker';
 import { getBrowserModelsMetadata, predictStage2BrowserOnnx } from '../lib/onnxClient';
 import { STAGE2_MAX_FRAMES } from '../lib/onnxPreprocess';
+import { formatSignForSpeech, isSpeechSupported, speakText, stopSpeech } from '../lib/speech';
 import type {
+  AuthStatus,
   LabelInventoryItem,
   OnnxRuntimeStatus,
   Stage2Engine,
   Stage2ManifestRow,
   Stage2PredictionResult,
 } from '../types/signbridge';
+import { AdminAccessBar } from './AdminAccessBar';
 
 const STAGE2_CANDIDATE_LABELS = [
   'HELLO',
@@ -45,6 +59,8 @@ interface Stage2IslTabProps {
   nodeOnnxStatus: OnnxRuntimeStatus | null;
   browserOnnxStatus: OnnxRuntimeStatus | null;
   onRefreshOnnxStatus: () => void;
+  authStatus: AuthStatus | null;
+  onAuthChanged: () => void;
 }
 
 export function Stage2IslTab({
@@ -58,6 +74,8 @@ export function Stage2IslTab({
   nodeOnnxStatus,
   browserOnnxStatus,
   onRefreshOnnxStatus,
+  authStatus,
+  onAuthChanged,
 }: Stage2IslTabProps) {
   const [engine, setEngine] = useState<Stage2Engine>('onnx-web');
   const [mirrored, setMirrored] = useState(true);
@@ -68,12 +86,20 @@ export function Stage2IslTab({
   const [stage2Error, setStage2Error] = useState<string | null>(null);
   const [stage2Classes, setStage2Classes] = useState<string[]>([]);
   const [vocabFilter, setVocabFilter] = useState('');
+  const [sentenceTokens, setSentenceTokens] = useState<string[]>([]);
+  const [autoAppendPhrase, setAutoAppendPhrase] = useState(false);
+  const [ttsEnabled, setTtsEnabled] = useState(false);
+  const [liveAnnouncement, setLiveAnnouncement] = useState('');
 
+  const speechAvailable = useMemo(() => isSpeechSupported(), []);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const inFlightRef = useRef(false);
   const lastAutoPredictRef = useRef(0);
   const autoEngineRef = useRef(false);
+  const lastAutoTokenRef = useRef<string | null>(null);
+  const lastSpokenRef = useRef<string | null>(null);
+  const lastAnnounceTsRef = useRef(0);
 
   const [labels, setLabels] = useState<LabelInventoryItem[]>([]);
   const [manifest, setManifest] = useState<Stage2ManifestRow[]>([]);
@@ -92,6 +118,10 @@ export function Stage2IslTab({
   );
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    return () => stopSpeech();
+  }, []);
 
   useEffect(() => {
     getBrowserModelsMetadata()
@@ -207,6 +237,30 @@ export function Stage2IslTab({
     void runStage2Sequence(bufferFrames);
   }, [autoPredict, bufferFrames, runStage2Sequence]);
 
+  useEffect(() => {
+    if (!stage2Pred || stage2Pred.confidence < 0.4) return;
+    const sign = stage2Pred.predictedLabel;
+    if (!sign || sign === 'UNKNOWN') return;
+
+    if (autoAppendPhrase && lastAutoTokenRef.current !== sign) {
+      lastAutoTokenRef.current = sign;
+      setSentenceTokens((prev) => [...prev, sign]);
+    }
+    if (ttsEnabled && lastSpokenRef.current !== sign) {
+      lastSpokenRef.current = sign;
+      speakText(sign);
+    }
+    const now = Date.now();
+    if (now - lastAnnounceTsRef.current >= 1000) {
+      lastAnnounceTsRef.current = now;
+      setLiveAnnouncement(
+        `Stage 2 prediction: ${formatSignForSpeech(sign)} at ${(
+          stage2Pred.confidence * 100
+        ).toFixed(0)} percent confidence`
+      );
+    }
+  }, [stage2Pred, autoAppendPhrase, ttsEnabled]);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -259,6 +313,11 @@ export function Stage2IslTab({
     }
   };
 
+  const stage2ClassSet = useMemo(
+    () => new Set(stage2Classes.map((c) => c.toUpperCase())),
+    [stage2Classes]
+  );
+
   const stage1Items = labels.filter((l) => l.stage === 'Stage 1');
   const stage2Items = labels.filter((l) => l.stage === 'Stage 2');
 
@@ -271,20 +330,54 @@ export function Stage2IslTab({
     return stage2Classes.filter((cls) => cls.toLowerCase().includes(q));
   }, [stage2Classes, vocabFilter]);
 
+  const sentenceText = sentenceTokens.map(formatSignForSpeech).join(' ');
+
   return (
     <div className="space-y-8">
-      <div>
-        <h1
-          className="text-3xl sm:text-4xl font-medium tracking-[-0.02em] text-[#122620]"
-          style={{ fontFamily: 'var(--font-display)' }}
+      <div className="sr-only" aria-live="polite" aria-atomic="true">
+        {liveAnnouncement}
+      </div>
+
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1
+            className="text-3xl sm:text-4xl font-medium tracking-[-0.02em] text-[#122620]"
+            style={{ fontFamily: 'var(--font-display)' }}
+          >
+            Stage 2 Indian Sign Language
+          </h1>
+          <p className="text-sm text-[#122620]/82 mt-3 leading-relaxed max-w-3xl">
+            Live 48-frame temporal BiGRU inference across 262 ISL classes using MediaPipe dual-hand
+            and 33-point pose landmarks (225 features/frame), alongside the candidate vocabulary
+            collection manifest.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          disabled={!speechAvailable}
+          onClick={() => {
+            if (ttsEnabled) {
+              stopSpeech();
+              setTtsEnabled(false);
+            } else {
+              setTtsEnabled(true);
+            }
+          }}
+          aria-pressed={ttsEnabled}
+          className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-[2px] border transition-colors cursor-pointer disabled:opacity-45 ${
+            ttsEnabled
+              ? 'bg-[#122620] text-[#EFECE6] border-[#122620]'
+              : 'glass-surface text-[#122620] border-[#122620]/20 hover:border-[#122620]/50'
+          }`}
         >
-          Stage 2 Indian Sign Language
-        </h1>
-        <p className="text-sm text-[#122620]/74 mt-3 leading-relaxed max-w-3xl">
-          Live 48-frame temporal BiGRU inference across 262 ISL classes using MediaPipe dual-hand
-          and 33-point pose landmarks (225 features/frame), alongside the candidate vocabulary
-          collection manifest.
-        </p>
+          {ttsEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+          {speechAvailable
+            ? ttsEnabled
+              ? 'Voice Readout: On'
+              : 'Voice Readout: Off'
+            : 'Voice Unavailable'}
+        </button>
       </div>
 
       {/* Stage 2 Live BiGRU Sequence Inference Studio */}
@@ -357,6 +450,10 @@ export function Stage2IslTab({
             <div className="flex justify-between">
               <span>Features / frame</span>
               <span className="font-mono tabular-nums text-[#122620]">225 (L+R+Pose)</span>
+            </div>
+            <div className="flex justify-between">
+              <span>Normalization</span>
+              <span className="font-mono text-[#122620]">shoulder center / span</span>
             </div>
             <div className="flex justify-between">
               <span>Top-1 / Top-5 test acc</span>
@@ -433,8 +530,16 @@ export function Stage2IslTab({
           </div>
 
           {activeOnnxSlot?.error && (
-            <div className="border border-[#C84322]/35 bg-[#C84322]/6 rounded-[2px] p-3 text-[11px] text-[#C84322] leading-relaxed">
-              {activeOnnxSlot.error}
+            <div className="border border-[#C84322]/35 bg-[#C84322]/6 rounded-[2px] p-3 text-[11px] text-[#C84322] leading-relaxed space-y-1">
+              <p>{activeOnnxSlot.error}</p>
+              {activeOnnxSlot.error.includes('external weights') && (
+                <p className="text-[#122620]/75">
+                  PyTorch exported external weights: place{' '}
+                  <span className="font-mono">stage2_isl_bigru.onnx.data</span> in{' '}
+                  <span className="font-mono">public/models/</span> or re-export in Kaggle with{' '}
+                  <span className="font-mono">dynamo=False</span>, then click Recheck.
+                </p>
+              )}
             </div>
           )}
           {webcamError && (
@@ -444,7 +549,10 @@ export function Stage2IslTab({
 
         <div className="space-y-5 min-w-0">
           {stage2Error && (
-            <div className="glass-surface border-[#C84322]/40 text-[#C84322] rounded-sm px-4 py-2.5 text-xs">
+            <div
+              role="alert"
+              className="glass-surface border-[#C84322]/40 text-[#B53718] rounded-sm px-4 py-2.5 text-xs font-medium"
+            >
               {stage2Error}
             </div>
           )}
@@ -456,10 +564,11 @@ export function Stage2IslTab({
                 ref={canvasRef}
                 width={960}
                 height={600}
+                aria-label="Stage 2 dual-hand and pose skeleton viewport"
                 className="w-full h-full object-contain block"
               />
-              <div className="absolute top-4 left-4 bg-[#122620]/88 backdrop-blur-sm border border-[#EFECE6]/15 rounded-[2px] px-4 py-3 text-[#EFECE6] max-w-xs">
-                <div className="text-[11px] font-mono text-[#EFECE6]/70">
+              <div className="absolute top-4 left-4 bg-[#122620]/90 backdrop-blur-sm border border-[#EFECE6]/18 rounded-[2px] px-4 py-3 text-[#EFECE6] max-w-xs">
+                <div className="text-[11px] font-mono text-[#EFECE6]/82">
                   {webcamActive
                     ? `Buffer ${bufferFrames.length}/${STAGE2_MAX_FRAMES} frames`
                     : 'Camera inactive'}
@@ -467,7 +576,7 @@ export function Stage2IslTab({
                 <div className="text-xl font-medium tracking-tight text-[#EFECE6] mt-0.5 font-mono">
                   {stage2Pred ? stage2Pred.predictedLabel : 'Waiting for sequence'}
                 </div>
-                <div className="text-xs font-mono tabular-nums text-[#EFECE6]/75 mt-0.5">
+                <div className="text-xs font-mono tabular-nums text-[#EFECE6]/85 mt-0.5">
                   {stage2Pred
                     ? `${(stage2Pred.confidence * 100).toFixed(1)}% · ${stage2Pred.framesUsed}f · ${stage2Pred.inferenceMs.toFixed(1)} ms`
                     : 'Left Hand + Right Hand + Pose (225-d)'}
@@ -478,8 +587,8 @@ export function Stage2IslTab({
                 <span
                   className={`px-2 py-0.5 rounded-[2px] border ${
                     liveStage2Frame?.leftHand
-                      ? 'bg-[#122620]/85 border-[#EFECE6]/30 text-[#EFECE6]'
-                      : 'bg-[#122620]/65 border-[#EFECE6]/12 text-[#EFECE6]/50'
+                      ? 'bg-[#122620]/88 border-[#EFECE6]/35 text-[#EFECE6]'
+                      : 'bg-[#122620]/75 border-[#EFECE6]/18 text-[#EFECE6]/75'
                   }`}
                 >
                   L-Hand {liveStage2Frame?.leftHand ? '21/21' : '—'}
@@ -487,8 +596,8 @@ export function Stage2IslTab({
                 <span
                   className={`px-2 py-0.5 rounded-[2px] border ${
                     liveStage2Frame?.rightHand
-                      ? 'bg-[#122620]/85 border-[#EFECE6]/30 text-[#EFECE6]'
-                      : 'bg-[#122620]/65 border-[#EFECE6]/12 text-[#EFECE6]/50'
+                      ? 'bg-[#122620]/88 border-[#EFECE6]/35 text-[#EFECE6]'
+                      : 'bg-[#122620]/75 border-[#EFECE6]/18 text-[#EFECE6]/75'
                   }`}
                 >
                   R-Hand {liveStage2Frame?.rightHand ? '21/21' : '—'}
@@ -496,8 +605,8 @@ export function Stage2IslTab({
                 <span
                   className={`px-2 py-0.5 rounded-[2px] border ${
                     liveStage2Frame?.pose
-                      ? 'bg-[#122620]/85 border-[#EFECE6]/30 text-[#EFECE6]'
-                      : 'bg-[#122620]/65 border-[#EFECE6]/12 text-[#EFECE6]/50'
+                      ? 'bg-[#122620]/88 border-[#EFECE6]/35 text-[#EFECE6]'
+                      : 'bg-[#122620]/75 border-[#EFECE6]/18 text-[#EFECE6]/75'
                   }`}
                 >
                   Pose {liveStage2Frame?.pose ? '33/33' : '—'}
@@ -508,7 +617,7 @@ export function Stage2IslTab({
             <div className="glass-surface rounded-sm p-5">
               <div className="flex items-center justify-between mb-4">
                 <h3 className="text-xs font-semibold text-[#122620]">Top-5 ISL Predictions</h3>
-                <span className="text-[11px] font-mono text-[#122620]/55">
+                <span className="text-[11px] font-mono text-[#122620]/75">
                   {stage2Classes.length || 262} signs
                 </span>
               </div>
@@ -522,19 +631,19 @@ export function Stage2IslTab({
                         <div className="flex items-center justify-between text-xs mb-1">
                           <span
                             className={`font-mono truncate ${
-                              isTop ? 'font-semibold text-[#122620]' : 'text-[#122620]/70'
+                              isTop ? 'font-semibold text-[#122620]' : 'text-[#122620]/78'
                             }`}
                           >
                             {entry.label}
                           </span>
-                          <span className="font-mono tabular-nums text-[#122620]/80 ml-2">
+                          <span className="font-mono tabular-nums text-[#122620]/86 ml-2">
                             {pct.toFixed(1)}%
                           </span>
                         </div>
                         <div className="h-1.5 bg-[#122620]/10 rounded-full overflow-hidden">
                           <div
                             className={`h-full transition-all duration-150 ${
-                              isTop ? 'bg-[#C84322]' : 'bg-[#122620]/45'
+                              isTop ? 'bg-[#C84322]' : 'bg-[#122620]/50'
                             }`}
                             style={{ width: `${Math.min(100, Math.max(0, pct))}%` }}
                           />
@@ -542,15 +651,96 @@ export function Stage2IslTab({
                       </div>
                     );
                   })}
-                  <div className="pt-2 border-t border-[#122620]/10 text-[11px] font-mono text-[#122620]/55">
+                  <div className="pt-2 border-t border-[#122620]/10 text-[11px] font-mono text-[#122620]/75">
                     {stage2Pred.modelId}
                   </div>
                 </div>
               ) : (
-                <p className="text-xs text-[#122620]/65 leading-relaxed">
+                <p className="text-xs text-[#122620]/78 leading-relaxed">
                   Start the camera to stream 225-feature hand and pose sequences into the 48-frame
                   BiGRU buffer, then classify continuously or manually.
                 </p>
+              )}
+            </div>
+          </div>
+
+          {/* Stage 2 Sentence Builder */}
+          <div className="glass-surface rounded-sm p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-[#122620]">
+                ISL Phrase Builder
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 text-xs text-[#122620]/85 mr-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoAppendPhrase}
+                    onChange={(e) => setAutoAppendPhrase(e.target.checked)}
+                    className="accent-[#122620]"
+                  />
+                  Auto-append (≥40%)
+                </label>
+                <button
+                  type="button"
+                  disabled={!stage2Pred}
+                  onClick={() =>
+                    stage2Pred && setSentenceTokens((prev) => [...prev, stage2Pred.predictedLabel])
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-[#122620] text-[#EFECE6] rounded-[2px] hover:bg-[#1B372E] disabled:opacity-45 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add Sign
+                </button>
+                <button
+                  type="button"
+                  disabled={sentenceTokens.length === 0}
+                  onClick={() => setSentenceTokens((prev) => prev.slice(0, -1))}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium border border-[#122620]/22 text-[#122620] rounded-[2px] disabled:opacity-45 cursor-pointer"
+                >
+                  <Undo2 className="w-3.5 h-3.5" />
+                  Undo
+                </button>
+                <button
+                  type="button"
+                  disabled={sentenceTokens.length === 0}
+                  onClick={() => {
+                    setSentenceTokens([]);
+                    lastAutoTokenRef.current = null;
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium border border-[#122620]/22 text-[#122620] rounded-[2px] disabled:opacity-45 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Clear
+                </button>
+                <button
+                  type="button"
+                  disabled={!speechAvailable || sentenceTokens.length === 0}
+                  onClick={() => speakText(sentenceText)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-[#C84322] text-[#EFECE6] rounded-[2px] disabled:opacity-45 cursor-pointer"
+                >
+                  <Volume2 className="w-3.5 h-3.5" />
+                  Speak
+                </button>
+              </div>
+            </div>
+            <div className="min-h-[40px] px-3.5 py-2.5 bg-[#EFECE6]/75 border border-[#122620]/15 rounded-[2px] flex flex-wrap items-center gap-2">
+              {sentenceTokens.length === 0 ? (
+                <span className="text-xs text-[#122620]/70">
+                  Sequence predictions added here form full ISL sentences.
+                </span>
+              ) : (
+                sentenceTokens.map((tok, idx) => (
+                  <button
+                    key={`${tok}-${idx}`}
+                    type="button"
+                    onClick={() =>
+                      setSentenceTokens((prev) => prev.filter((_, i) => i !== idx))
+                    }
+                    className="px-2 py-0.5 text-xs font-mono bg-[#122620] text-[#EFECE6] rounded-[2px] hover:bg-[#C84322] cursor-pointer"
+                  >
+                    {formatSignForSpeech(tok)} ×
+                  </button>
+                ))
               )}
             </div>
           </div>
@@ -565,7 +755,7 @@ export function Stage2IslTab({
               <h2 className="text-sm font-semibold text-[#122620]">
                 Stage 2 ONNX Vocabulary ({stage2Classes.length} ISL Signs)
               </h2>
-              <p className="text-xs text-[#122620]/62 mt-0.5">
+              <p className="text-xs text-[#122620]/75 mt-0.5">
                 Loaded from public/models/models_metadata.json
               </p>
             </div>
@@ -581,7 +771,7 @@ export function Stage2IslTab({
             {filteredVocab.map((cls) => (
               <span
                 key={cls}
-                className="px-2 py-0.5 text-[11px] font-mono rounded-[2px] border border-[#122620]/14 bg-[#EFECE6]/60 text-[#122620]/85"
+                className="px-2 py-0.5 text-[11px] font-mono rounded-[2px] border border-[#122620]/14 bg-[#EFECE6]/60 text-[#122620]/88"
               >
                 {cls}
               </span>
@@ -590,8 +780,17 @@ export function Stage2IslTab({
         </section>
       )}
 
+      <AdminAccessBar
+        authStatus={authStatus}
+        onAuthChanged={onAuthChanged}
+        actionScope="Stage 2 manifest logging & CSV export"
+      />
+
       {error && (
-        <div className="glass-surface border-[#C84322]/40 text-[#C84322] rounded-sm px-4 py-3 text-xs">
+        <div
+          role="alert"
+          className="glass-surface border-[#C84322]/40 text-[#B53718] rounded-sm px-4 py-3 text-xs font-medium"
+        >
           {error}
         </div>
       )}
@@ -645,15 +844,26 @@ export function Stage2IslTab({
               <tbody className="divide-y divide-[#122620]/8">
                 {stage2Items.map((item) => {
                   const vidCount = manifest.filter((m) => m.label === item.label).length;
+                  const inOnnx =
+                    stage2ClassSet.size > 0 && stage2ClassSet.has(item.label.toUpperCase());
                   return (
                     <tr key={item.label} className="hover:bg-[#122620]/4">
                       <td className="py-2 px-4 font-mono font-medium text-[#122620]">
-                        {item.label}
+                        <div>{item.label}</div>
+                        {stage2ClassSet.size > 0 && (
+                          <div
+                            className={`text-[10px] mt-0.5 ${
+                              inOnnx ? 'text-[#122620]/75' : 'text-[#B53718]'
+                            }`}
+                          >
+                            {inOnnx ? 'In 262-class ONNX' : 'Starter-only (not in 262-class ONNX)'}
+                          </div>
+                        )}
                       </td>
                       <td className="py-2 px-4 font-mono tabular-nums text-right text-[#122620]">
                         {vidCount}
                       </td>
-                      <td className="py-2 px-4 text-[#122620]/68">{item.dataStatus}</td>
+                      <td className="py-2 px-4 text-[#122620]/78">{item.dataStatus}</td>
                     </tr>
                   );
                 })}
@@ -707,14 +917,22 @@ export function Stage2IslTab({
                 onChange={(e) => setLabel(e.target.value)}
                 className="w-full px-2.5 py-2 text-xs font-mono bg-[#EFECE6]/60 border border-[#122620]/20 rounded-[2px] focus:outline-none focus:border-[#122620]"
               >
-                {[
-                  ...STAGE2_CANDIDATE_LABELS,
-                  ...stage2Classes.filter((cls) => !STAGE2_CANDIDATE_LABELS.includes(cls)),
-                ].map((lbl) => (
-                  <option key={lbl} value={lbl}>
-                    {lbl}
-                  </option>
-                ))}
+                <optgroup label="Starter Vocabulary">
+                  {STAGE2_CANDIDATE_LABELS.map((lbl) => (
+                    <option key={lbl} value={lbl}>
+                      {lbl}
+                    </option>
+                  ))}
+                </optgroup>
+                {stage2Classes.length > 0 && (
+                  <optgroup label={`Trained ISL Model (${stage2Classes.length} signs)`}>
+                    {stage2Classes.map((cls) => (
+                      <option key={`cls-${cls}`} value={cls}>
+                        {cls}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
               </select>
             </div>
             <div>
@@ -812,10 +1030,17 @@ export function Stage2IslTab({
             />
           </div>
 
+          {stage2ClassSet.size > 0 && !stage2ClassSet.has(label.toUpperCase()) && (
+            <p className="text-[11px] text-[#B53718] leading-relaxed">
+              Note: <span className="font-mono">{label}</span> is a starter candidate label and is
+              not part of the 262-class ONNX BiGRU vocabulary yet.
+            </p>
+          )}
+
           <button
             type="submit"
-            disabled={submitting}
-            className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-medium text-[#EFECE6] bg-[#C84322] rounded-[2px] hover:bg-[#AE371A] disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+            disabled={submitting || !authStatus?.authenticated}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-medium text-[#EFECE6] bg-[#C84322] rounded-[2px] hover:bg-[#AE371A] disabled:opacity-45 transition-colors whitespace-nowrap cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
             {submitting ? 'Saving...' : 'Add to Manifest CSV'}
@@ -829,13 +1054,14 @@ export function Stage2IslTab({
             </h3>
             <button
               type="button"
+              disabled={!authStatus?.authenticated}
               onClick={() => {
                 setError(null);
                 downloadCsvApi('manifest', 'isl_video_manifest.csv').catch((err) =>
                   setError(err instanceof Error ? err.message : 'Export failed')
                 );
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#122620] border border-[#122620]/22 rounded-[2px] hover:border-[#122620]/50 whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#122620] border border-[#122620]/22 rounded-[2px] hover:border-[#122620]/50 disabled:opacity-45 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
               Export CSV
@@ -843,16 +1069,16 @@ export function Stage2IslTab({
           </div>
 
           {loading ? (
-            <div className="px-5 py-8 text-xs text-[#122620]/62">Loading manifest...</div>
+            <div className="px-5 py-8 text-xs text-[#122620]/75">Loading manifest...</div>
           ) : manifest.length === 0 ? (
-            <div className="px-5 py-8 text-xs text-[#122620]/65 leading-relaxed">
+            <div className="px-5 py-8 text-xs text-[#122620]/78 leading-relaxed">
               No Stage 2 video sequences logged yet. Use the form on the left to register verified
               ISL video recordings into datasets/stage2_isl/isl_video_manifest_template.csv.
             </div>
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
-                <thead className="bg-[#EFECE6]/70 border-b border-[#122620]/12 text-[#122620]/62">
+                <thead className="bg-[#EFECE6]/70 border-b border-[#122620]/12 text-[#122620]/78">
                   <tr>
                     <th className="py-2.5 px-4 font-medium">Video ID</th>
                     <th className="py-2.5 px-3 font-medium">Signer</th>
@@ -864,8 +1090,8 @@ export function Stage2IslTab({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#122620]/8">
-                  {manifest.map((row) => (
-                    <tr key={row.video_id} className="hover:bg-[#122620]/4">
+                  {manifest.map((row, idx) => (
+                    <tr key={`${row.video_id}-${idx}`} className="hover:bg-[#122620]/4">
                       <td className="py-2 px-4 font-mono font-medium text-[#122620]">
                         {row.video_id}
                       </td>

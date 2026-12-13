@@ -82,6 +82,17 @@ export interface ModelEvaluation {
   classes: string[];
   classificationReport: ClassMetrics[];
   confusionMatrix: number[][];
+  splitStrategy?: 'burst-grouped' | 'chronological-block' | 'stratified';
+  burstCount?: number;
+  chronologicalAccuracy?: number;
+  normalized?: boolean;
+}
+
+export interface AuthStatus {
+  configured: boolean;
+  envOverride: boolean;
+  authenticated: boolean;
+  role: 'admin' | null;
 }
 
 export type Stage1Engine = 'rf-node' | 'onnx-web' | 'onnx-node';

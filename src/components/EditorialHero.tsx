@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { ArrowUpRight, Camera } from 'lucide-react';
 import { fetchSamplesApi, predictApi } from '../lib/api';
 import { featuresToLandmarks } from '../lib/handTracker';
+import { predictStage1BrowserOnnx } from '../lib/onnxClient';
 import type { Landmark3D, ModelEvaluation, PredictionResult } from '../types/signbridge';
 import heroHandPaper from '../assets/images/hero_hand_paper_1797160847533.jpg';
 import heroHandConcrete from '../assets/images/hero_hand_concrete_1797160846172.jpg';
@@ -45,7 +46,7 @@ const MEDIA_OPTIONS: MediaOption[] = [
     id: 'live',
     label: 'Live 21-Point',
     alt: 'Interactive 21-point 3D hand landmark recognition viewport',
-    caption: 'Live MediaPipe Skeleton · Real-time Stage 1 ONNX MLP & Random Forest classification',
+    caption: 'Live MediaPipe Skeleton · Stage 1 ONNX MLP & Random Forest classification',
   },
 ];
 
@@ -55,6 +56,7 @@ interface EditorialHeroProps {
   videoStream: MediaStream | null;
   liveLandmarks: Landmark3D[] | null;
   modelEvaluation: ModelEvaluation | null;
+  stage1OnnxReady?: boolean;
   onVideoReady: (videoEl: HTMLVideoElement | null) => void;
   onOpenRecognize: () => void;
   onOpenTrain: () => void;
@@ -67,6 +69,7 @@ export function EditorialHero({
   videoStream,
   liveLandmarks,
   modelEvaluation,
+  stage1OnnxReady = false,
   onVideoReady,
   onOpenRecognize,
   onOpenTrain,
@@ -86,9 +89,11 @@ export function EditorialHero({
         if (cancelled || res.samples.length === 0) return;
         const sample = res.samples[0];
         setSampleLandmarks(featuresToLandmarks(sample.features));
-        const pred = await predictApi(sample.features, 'onnx').catch(() =>
-          predictApi(sample.features, 'rf')
-        );
+        const pred = stage1OnnxReady
+          ? await predictStage1BrowserOnnx(sample.features).catch(() =>
+              predictApi(sample.features, 'rf')
+            )
+          : await predictApi(sample.features, 'rf');
         if (!cancelled) setSamplePrediction(pred);
       })
       .catch(() => {});
@@ -96,7 +101,7 @@ export function EditorialHero({
     return () => {
       cancelled = true;
     };
-  }, [mediaKey, webcamActive]);
+  }, [mediaKey, webcamActive, stage1OnnxReady]);
 
   // Auto-switch to live mode if user starts webcam while on hero
   useEffect(() => {
@@ -135,8 +140,8 @@ export function EditorialHero({
           {/* Left Editorial Column — Spread generously with open negative space */}
           <div className="lg:col-span-5 xl:col-span-4 relative z-20 flex flex-col justify-between gap-10 lg:pb-8">
             <p className="text-[17px] sm:text-[18px] leading-[1.68] text-[#122620]/82 max-w-[36ch]">
-              SignBridge reads twenty-one 3D hand landmarks from a single camera frame, turning
-              natural movement into reliable sign recognition trained on real collected gestures.
+              SignBridge pairs a 99.77% Stage 1 hand-pose classifier with a 262-sign temporal ISL
+              BiGRU sequence model, backed by live MediaPipe tracking and real dataset training.
             </p>
 
             {/* Primary CTA Button — Sole vermilion button anchor, widely spaced from body prose */}

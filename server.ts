@@ -5,12 +5,19 @@ import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 import {
   appendCsvRow,
+  escapeCsvCell,
+  parseCsvText,
   readCsvFile,
   REAL_FEATURE_COLUMNS,
 } from './server/ml/csvUtils.ts';
 import { loadDataset, validateDataset } from './server/ml/validateDataset.ts';
-import { RandomForestModel, trainRandomForest } from './server/ml/randomForest.ts';
+import {
+  RandomForestModel,
+  trainRandomForest,
+  validateAndNormalizeStage1Features,
+} from './server/ml/randomForest.ts';
 import { OnnxInferenceManager } from './server/ml/onnxInference.ts';
+import { AdminAuthManager, createRateLimiter } from './server/ml/security.ts';
 import type {
   LabelInventoryItem,
   Stage2ManifestRow,
@@ -40,6 +47,7 @@ const VALID_STAGE1_LABELS = new Set([
 let activeModel: RandomForestModel | null = null;
 let trainingPromise: Promise<RandomForestModel> | null = null;
 const onnxManager = new OnnxInferenceManager(ROOT_DIR);
+const adminAuth = new AdminAuthManager(ROOT_DIR);
 
 async function ensureActiveModel(): Promise<RandomForestModel> {
   if (activeModel) return activeModel;
@@ -57,7 +65,7 @@ async function ensureActiveModel(): Promise<RandomForestModel> {
       activeModel = model;
       console.log(
         `[SignBridge AI] Initial Random Forest trained on ${loaded.samples.length} real samples ` +
-          `(${(model.evaluation.accuracy * 100).toFixed(2)}% test accuracy in ${model.evaluation.trainingDurationMs}ms)`
+          `(${(model.evaluation.accuracy * 100).toFixed(2)}% ${model.evaluation.splitStrategy ?? 'test'} accuracy in ${model.evaluation.trainingDurationMs}ms)`
       );
       return model;
     })().finally(() => {
@@ -67,13 +75,113 @@ async function ensureActiveModel(): Promise<RandomForestModel> {
   return trainingPromise;
 }
 
+function isModelUnavailableError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('missing') ||
+    lower.includes('not loaded') ||
+    lower.includes('unavailable') ||
+    lower.includes('external weights')
+  );
+}
+
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=()');
+    next();
+  });
+
   app.use(express.json({ limit: '4mb' }));
   app.use('/ort', express.static(path.join(ROOT_DIR, 'node_modules', 'onnxruntime-web', 'dist')));
 
+  const authLimiter = createRateLimiter({ windowMs: 60_000, max: 15, name: 'auth' });
+  const readLimiter = createRateLimiter({ windowMs: 60_000, max: 180, name: 'api-read' });
+  const predictLimiter = createRateLimiter({ windowMs: 60_000, max: 600, name: 'predict' });
+  const writeLimiter = createRateLimiter({ windowMs: 60_000, max: 120, name: 'dataset-write' });
+  const trainLimiter = createRateLimiter({ windowMs: 60_000, max: 10, name: 'model-train' });
+
+  // Auth status & admin unlock routes
+  app.get('/api/auth/status', readLimiter, async (req, res) => {
+    try {
+      const cfg = await adminAuth.isConfigured();
+      const token = adminAuth.extractBearerToken(req);
+      const session = adminAuth.verifyToken(token);
+      res.json({
+        configured: cfg.configured,
+        envOverride: cfg.envOverride,
+        authenticated: session !== null,
+        role: session?.role ?? null,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to read auth status';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/auth/setup', authLimiter, async (req, res) => {
+    try {
+      const { passcode } = (req.body ?? {}) as { passcode?: unknown };
+      if (typeof passcode !== 'string') {
+        res.status(400).json({ error: 'Passcode string is required.' });
+        return;
+      }
+      const token = await adminAuth.setupInitialAdmin(passcode);
+      res.status(201).json({
+        authenticated: true,
+        role: 'admin',
+        token,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Admin setup failed';
+      const status = message.includes('already') || message.includes('controlled') ? 409 : 400;
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/auth/login', authLimiter, async (req, res) => {
+    try {
+      const cfg = await adminAuth.isConfigured();
+      if (!cfg.configured) {
+        res.status(409).json({
+          error: 'Admin passcode is not configured yet. Complete initial setup first.',
+        });
+        return;
+      }
+      const { passcode } = (req.body ?? {}) as { passcode?: unknown };
+      if (typeof passcode !== 'string' || !passcode.trim()) {
+        res.status(400).json({ error: 'Passcode is required.' });
+        return;
+      }
+      const token = await adminAuth.verifyLogin(passcode);
+      if (!token) {
+        res.status(401).json({ error: 'Invalid admin passcode.' });
+        return;
+      }
+      res.json({
+        authenticated: true,
+        role: 'admin',
+        token,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Login failed';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/auth/logout', authLimiter, (req, res) => {
+    const token = adminAuth.extractBearerToken(req);
+    adminAuth.revokeToken(token);
+    res.json({ authenticated: false, role: null });
+  });
+
   // Health check
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', readLimiter, (_req, res) => {
     res.json({
       status: 'ok',
       modelReady: activeModel !== null,
@@ -82,7 +190,7 @@ async function startServer() {
   });
 
   // Dataset validation (ports ml/evaluation/validate_dataset.py)
-  app.get('/api/dataset/validate', async (req, res) => {
+  app.get('/api/dataset/validate', readLimiter, async (req, res) => {
     try {
       const datasetKey = req.query.dataset === 'synthetic' ? 'synthetic' : 'real';
       const report = await validateDataset(ROOT_DIR, datasetKey);
@@ -94,7 +202,7 @@ async function startServer() {
   });
 
   // Fetch recorded landmark samples (optionally filtered by label)
-  app.get('/api/dataset/samples', async (req, res) => {
+  app.get('/api/dataset/samples', readLimiter, async (req, res) => {
     try {
       const datasetKey = req.query.dataset === 'synthetic' ? 'synthetic' : 'real';
       const labelFilter = typeof req.query.label === 'string' ? req.query.label.trim() : '';
@@ -131,10 +239,10 @@ async function startServer() {
     }
   });
 
-  // Append a newly captured hand landmark sample (ports ml/landmark_extraction/collect_dataset.py)
-  app.post('/api/dataset/samples', async (req, res) => {
+  // Append a newly captured hand landmark sample (Admin-protected + landmark sanity validation)
+  app.post('/api/dataset/samples', writeLimiter, adminAuth.requireAdmin, async (req, res) => {
     try {
-      const { label, features } = req.body as { label?: unknown; features?: unknown };
+      const { label, features } = (req.body ?? {}) as { label?: unknown; features?: unknown };
 
       if (typeof label !== 'string' || !VALID_STAGE1_LABELS.has(label)) {
         res.status(400).json({ error: 'Invalid Stage 1 label.' });
@@ -147,6 +255,12 @@ async function startServer() {
         !features.every((v) => typeof v === 'number' && Number.isFinite(v))
       ) {
         res.status(400).json({ error: 'Expected 63 finite numeric landmark coordinates.' });
+        return;
+      }
+
+      const normCheck = validateAndNormalizeStage1Features(features);
+      if (!normCheck.valid) {
+        res.status(400).json({ error: `Rejected landmark sample: ${normCheck.reason}` });
         return;
       }
 
@@ -173,7 +287,7 @@ async function startServer() {
   });
 
   // Model status & evaluation metrics
-  app.get('/api/model/status', async (_req, res) => {
+  app.get('/api/model/status', readLimiter, async (_req, res) => {
     try {
       const model = await ensureActiveModel();
       res.json(model.evaluation);
@@ -183,8 +297,8 @@ async function startServer() {
     }
   });
 
-  // Train Random Forest model (ports ml/training/train_real_model.py & train_static_model.py)
-  app.post('/api/model/train', async (req, res) => {
+  // Train Random Forest model (Admin-protected + strict rate limit)
+  app.post('/api/model/train', trainLimiter, adminAuth.requireAdmin, async (req, res) => {
     try {
       const body = (req.body ?? {}) as Partial<TrainRequestConfig>;
       const datasetKey = body.datasetKey === 'synthetic' ? 'synthetic' : 'real';
@@ -209,9 +323,9 @@ async function startServer() {
   });
 
   // Live single-frame landmark inference (Random Forest or Stage 1 ONNX)
-  app.post('/api/predict', async (req, res) => {
+  app.post('/api/predict', predictLimiter, async (req, res) => {
     try {
-      const { features, engine } = req.body as { features?: unknown; engine?: unknown };
+      const { features, engine } = (req.body ?? {}) as { features?: unknown; engine?: unknown };
       if (
         !Array.isArray(features) ||
         features.length !== 63 ||
@@ -232,12 +346,12 @@ async function startServer() {
       res.json(prediction);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Inference error';
-      res.status(500).json({ error: message });
+      res.status(isModelUnavailableError(message) ? 503 : 500).json({ error: message });
     }
   });
 
   // Backend ONNX status (Stage 1 MLP + Stage 2 ISL BiGRU)
-  app.get('/api/onnx/status', async (_req, res) => {
+  app.get('/api/onnx/status', readLimiter, async (_req, res) => {
     try {
       const status = await onnxManager.getStatus();
       res.json(status);
@@ -248,9 +362,9 @@ async function startServer() {
   });
 
   // Backend ONNX Stage 1 inference
-  app.post('/api/onnx/predict/stage1', async (req, res) => {
+  app.post('/api/onnx/predict/stage1', predictLimiter, async (req, res) => {
     try {
-      const { features } = req.body as { features?: unknown };
+      const { features } = (req.body ?? {}) as { features?: unknown };
       if (
         !Array.isArray(features) ||
         features.length !== 63 ||
@@ -263,14 +377,14 @@ async function startServer() {
       res.json(prediction);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Stage 1 ONNX inference error';
-      res.status(500).json({ error: message });
+      res.status(isModelUnavailableError(message) ? 503 : 500).json({ error: message });
     }
   });
 
   // Backend ONNX Stage 2 ISL sequence inference (1..48 frames of 225 features)
-  app.post('/api/onnx/predict/stage2', async (req, res) => {
+  app.post('/api/onnx/predict/stage2', predictLimiter, async (req, res) => {
     try {
-      const { frames } = req.body as { frames?: unknown };
+      const { frames } = (req.body ?? {}) as { frames?: unknown };
       if (
         !Array.isArray(frames) ||
         frames.length === 0 ||
@@ -290,12 +404,12 @@ async function startServer() {
       res.json(prediction);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Stage 2 ONNX inference error';
-      res.status(500).json({ error: message });
+      res.status(isModelUnavailableError(message) ? 503 : 500).json({ error: message });
     }
   });
 
   // All 20 labels inventory (datasets/all_20_labels.csv + real counts)
-  app.get('/api/labels', async (_req, res) => {
+  app.get('/api/labels', readLimiter, async (_req, res) => {
     try {
       const labelsPath = path.join(ROOT_DIR, 'datasets', 'all_20_labels.csv');
       const { rows } = await readCsvFile(labelsPath);
@@ -330,7 +444,7 @@ async function startServer() {
   });
 
   // Stage 2 ISL video manifest
-  app.get('/api/stage2/manifest', async (_req, res) => {
+  app.get('/api/stage2/manifest', readLimiter, async (_req, res) => {
     try {
       const manifestPath = path.join(
         ROOT_DIR,
@@ -360,9 +474,9 @@ async function startServer() {
     }
   });
 
-  app.post('/api/stage2/manifest', async (req, res) => {
+  app.post('/api/stage2/manifest', writeLimiter, adminAuth.requireAdmin, async (req, res) => {
     try {
-      const body = req.body as Partial<Stage2ManifestRow>;
+      const body = (req.body ?? {}) as Partial<Stage2ManifestRow>;
       const videoId = String(body.video_id ?? '').trim();
       const signerId = String(body.signer_id ?? '').trim();
       const label = String(body.label ?? '').trim();
@@ -372,18 +486,10 @@ async function startServer() {
         return;
       }
 
-      const dominantHand =
-        body.dominant_hand === 'left' || body.dominant_hand === 'both'
-          ? body.dominant_hand
-          : 'right';
-      const fps = Math.max(1, Math.min(240, Number(body.fps) || 30));
-      const frameCount = Math.max(1, Math.min(100000, Number(body.frame_count) || 90));
-      const videoPath = String(body.video_path ?? `datasets/stage2_isl/videos/${videoId}.mp4`).trim();
-      const validationStatus =
-        body.validation_status === 'reviewed' || body.validation_status === 'validated'
-          ? body.validation_status
-          : 'pending';
-      const notes = String(body.notes ?? '').trim();
+      if (videoId.length > 64 || signerId.length > 64 || label.length > 80) {
+        res.status(400).json({ error: 'Field length exceeds allowed limits.' });
+        return;
+      }
 
       const manifestPath = path.join(
         ROOT_DIR,
@@ -391,6 +497,38 @@ async function startServer() {
         'stage2_isl',
         'isl_video_manifest_template.csv'
       );
+
+      // Prevent duplicate video_id entries
+      try {
+        const existing = await readCsvFile(manifestPath);
+        const duplicate = existing.rows.some(
+          (r) => (r[0] ?? '').trim().toLowerCase() === videoId.toLowerCase()
+        );
+        if (duplicate) {
+          res.status(409).json({
+            error: `Video ID "${videoId}" already exists in isl_video_manifest_template.csv.`,
+          });
+          return;
+        }
+      } catch {
+        // Manifest file might not exist yet; appendCsvRow creates it
+      }
+
+      const dominantHand =
+        body.dominant_hand === 'left' || body.dominant_hand === 'both'
+          ? body.dominant_hand
+          : 'right';
+      const fps = Math.max(1, Math.min(240, Number(body.fps) || 30));
+      const frameCount = Math.max(1, Math.min(100000, Number(body.frame_count) || 90));
+      const videoPath = String(
+        body.video_path ?? `datasets/stage2_isl/videos/${videoId}.mp4`
+      ).trim();
+      const validationStatus =
+        body.validation_status === 'reviewed' || body.validation_status === 'validated'
+          ? body.validation_status
+          : 'pending';
+      const notes = String(body.notes ?? '').trim().slice(0, 500);
+
       const headers = [
         'video_id',
         'signer_id',
@@ -434,29 +572,54 @@ async function startServer() {
     }
   });
 
-  // CSV export endpoint
-  app.get('/api/dataset/export', async (req, res) => {
+  // CSV export endpoint (Admin-protected + strict dataset parameter validation + formula neutralization)
+  app.get('/api/dataset/export', readLimiter, adminAuth.requireAdmin, async (req, res) => {
     try {
-      const target = String(req.query.dataset ?? 'real');
-      let filePath = path.join(ROOT_DIR, 'datasets', 'stage1_static', 'real_hand_landmarks.csv');
-      let downloadName = 'real_hand_landmarks.csv';
+      const target = req.query.dataset === undefined ? 'real' : String(req.query.dataset);
+      let filePath = '';
+      let downloadName = '';
 
-      if (target === 'synthetic') {
+      if (target === 'real') {
+        filePath = path.join(ROOT_DIR, 'datasets', 'stage1_static', 'real_hand_landmarks.csv');
+        downloadName = 'real_hand_landmarks.csv';
+      } else if (target === 'synthetic') {
         filePath = path.join(ROOT_DIR, 'datasets', 'stage1_static', 'synthetic_hand_landmarks.csv');
         downloadName = 'synthetic_hand_landmarks.csv';
       } else if (target === 'manifest') {
         filePath = path.join(ROOT_DIR, 'datasets', 'stage2_isl', 'isl_video_manifest_template.csv');
         downloadName = 'isl_video_manifest.csv';
+      } else {
+        res.status(400).json({
+          error: 'Invalid dataset parameter. Expected "real", "synthetic", or "manifest".',
+        });
+        return;
       }
 
-      const content = await fs.readFile(filePath, 'utf-8');
+      const rawContent = await fs.readFile(filePath, 'utf-8');
+      const parsed = parseCsvText(rawContent);
+      const safeLines: string[] = [];
+      if (parsed.headers.length > 0) {
+        safeLines.push(parsed.headers.map(escapeCsvCell).join(','));
+        for (const row of parsed.rows) {
+          safeLines.push(row.map(escapeCsvCell).join(','));
+        }
+      }
+
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
-      res.send(content);
+      res.send(safeLines.join('\n') + (safeLines.length > 0 ? '\n' : ''));
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Export failed';
       res.status(500).json({ error: message });
     }
+  });
+
+  // Catch unknown /api/* endpoints as explicit 404 JSON rather than falling through to SPA HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({
+      success: false,
+      error: 'API endpoint not found',
+    });
   });
 
   if (IS_PROD) {

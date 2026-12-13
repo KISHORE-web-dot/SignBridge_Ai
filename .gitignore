@@ -12,6 +12,7 @@ env/
 .env
 .env.*
 !.env.example
+.signbridge-admin.json
 
 # Node dependencies and build output
 node_modules/

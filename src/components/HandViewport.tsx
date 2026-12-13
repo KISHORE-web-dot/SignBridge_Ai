@@ -3,8 +3,9 @@ import { drawHandSkeleton } from '../lib/handTracker';
 import type { Landmark3D } from '../types/signbridge';
 
 interface HandViewportProps {
-  mode: 'webcam' | 'sample';
+  mode: 'webcam' | 'sample' | 'image';
   videoStream: MediaStream | null;
+  uploadedImageEl?: HTMLImageElement | null;
   landmarks: Landmark3D[] | null;
   mirrored: boolean;
   showIndices: boolean;
@@ -20,6 +21,7 @@ interface HandViewportProps {
 export function HandViewport({
   mode,
   videoStream,
+  uploadedImageEl = null,
   landmarks,
   mirrored,
   showIndices,
@@ -46,6 +48,11 @@ export function HandViewport({
       video.srcObject = null;
       onVideoReady?.(null);
     }
+
+    return () => {
+      video.srcObject = null;
+      onVideoReady?.(null);
+    };
   }, [mode, videoStream, onVideoReady]);
 
   useEffect(() => {
@@ -77,20 +84,47 @@ export function HandViewport({
             showGrid: false,
           });
         }
+      } else if (mode === 'image' && uploadedImageEl && uploadedImageEl.naturalWidth > 0) {
+        ctx.fillStyle = '#122620';
+        ctx.fillRect(0, 0, width, height);
+
+        const scale = Math.min(
+          width / uploadedImageEl.naturalWidth,
+          height / uploadedImageEl.naturalHeight
+        );
+        const drawW = uploadedImageEl.naturalWidth * scale;
+        const drawH = uploadedImageEl.naturalHeight * scale;
+        const offsetX = (width - drawW) / 2;
+        const offsetY = (height - drawH) / 2;
+
+        ctx.drawImage(uploadedImageEl, offsetX, offsetY, drawW, drawH);
+
+        if (landmarks && landmarks.length >= 21) {
+          const mapped = landmarks.map((pt) => ({
+            x: (offsetX + pt.x * drawW) / width,
+            y: (offsetY + pt.y * drawH) / height,
+            z: pt.z,
+          }));
+          drawHandSkeleton(ctx, mapped, width, height, {
+            mirrored: false,
+            showIndices,
+            showGrid: false,
+          });
+        }
       } else {
         // Deep architectural pine canvas stage
         ctx.fillStyle = '#122620';
         ctx.fillRect(0, 0, width, height);
 
         drawHandSkeleton(ctx, landmarks ?? [], width, height, {
-          mirrored: false,
+          mirrored: mode === 'sample' ? mirrored : false,
           showIndices,
           showGrid: true,
         });
 
         ctx.save();
         ctx.font = '500 10px "IBM Plex Mono", monospace';
-        ctx.fillStyle = 'rgba(239, 236, 230, 0.45)';
+        ctx.fillStyle = 'rgba(239, 236, 230, 0.72)';
         for (let t = 0.2; t <= 0.81; t += 0.2) {
           ctx.fillText(t.toFixed(1), t * width - 8, height - 8);
           ctx.fillText(t.toFixed(1), 8, t * height + 3);
@@ -107,14 +141,21 @@ export function HandViewport({
     return () => {
       if (animId) cancelAnimationFrame(animId);
     };
-  }, [mode, videoStream, landmarks, mirrored, showIndices]);
+  }, [mode, videoStream, uploadedImageEl, landmarks, mirrored, showIndices]);
 
   const statusColorClass =
     statusTone === 'nominal'
       ? 'text-[#EFECE6]'
       : statusTone === 'warn'
-        ? 'text-[#E39A7B]'
-        : 'text-[#EFECE6]/60';
+        ? 'text-[#F0AD90]'
+        : 'text-[#EFECE6]/82';
+
+  const modeBadgeLabel =
+    mode === 'webcam'
+      ? 'Webcam Feed'
+      : mode === 'image'
+        ? 'Uploaded Image'
+        : 'Recorded Sample';
 
   return (
     <div
@@ -127,11 +168,12 @@ export function HandViewport({
         ref={canvasRef}
         width={960}
         height={600}
+        aria-label={`${modeBadgeLabel} hand landmark viewport`}
         className="w-full h-full object-contain block cursor-crosshair"
       />
 
       {(overlayTitle || statusLabel) && (
-        <div className="absolute top-4 left-4 bg-[#122620]/88 backdrop-blur-sm border border-[#EFECE6]/15 rounded-[2px] px-4 py-3 text-[#EFECE6] max-w-xs">
+        <div className="absolute top-4 left-4 bg-[#122620]/90 backdrop-blur-sm border border-[#EFECE6]/18 rounded-[2px] px-4 py-3 text-[#EFECE6] max-w-xs">
           {statusLabel && (
             <div className={`text-[11px] font-mono tracking-wide ${statusColorClass}`}>
               {statusLabel}
@@ -143,18 +185,18 @@ export function HandViewport({
             </div>
           )}
           {overlaySubtitle && (
-            <div className="text-xs font-mono tabular-nums text-[#EFECE6]/75 mt-0.5">
+            <div className="text-xs font-mono tabular-nums text-[#EFECE6]/85 mt-0.5">
               {overlaySubtitle}
             </div>
           )}
         </div>
       )}
 
-      <div className="absolute top-4 right-4 bg-[#122620]/88 backdrop-blur-sm border border-[#EFECE6]/15 rounded-[2px] px-3.5 py-1.5 text-xs font-mono text-[#EFECE6]/85 flex items-center gap-2">
-        <span>{mode === 'webcam' ? 'Webcam Feed' : 'Recorded Sample'}</span>
+      <div className="absolute top-4 right-4 bg-[#122620]/90 backdrop-blur-sm border border-[#EFECE6]/18 rounded-[2px] px-3.5 py-1.5 text-xs font-mono text-[#EFECE6]/92 flex items-center gap-2">
+        <span>{modeBadgeLabel}</span>
         {sampleGroundTruth && (
           <>
-            <span className="text-[#EFECE6]/35">/</span>
+            <span className="text-[#EFECE6]/50">/</span>
             <span className="text-[#EFECE6]">{sampleGroundTruth}</span>
           </>
         )}
@@ -162,18 +204,24 @@ export function HandViewport({
 
       {!landmarks && (
         <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none px-6 text-center">
-          <div className="bg-[#122620]/88 border border-[#EFECE6]/15 rounded-[2px] px-6 py-4 max-w-sm">
+          <div className="bg-[#122620]/90 border border-[#EFECE6]/18 rounded-[2px] px-6 py-4 max-w-sm">
             <p className="text-sm font-medium text-[#EFECE6]">
               {mode === 'webcam'
                 ? videoStream
                   ? 'Hold one hand in front of the camera'
                   : 'Webcam is paused'
-                : 'Select a recorded pose to inspect'}
+                : mode === 'image'
+                  ? uploadedImageEl
+                    ? 'No hand landmarks detected in this image'
+                    : 'Upload a hand image to classify'
+                  : 'Select a recorded pose to inspect'}
             </p>
-            <p className="text-xs text-[#EFECE6]/68 mt-1.5 leading-relaxed">
+            <p className="text-xs text-[#EFECE6]/82 mt-1.5 leading-relaxed">
               {mode === 'webcam'
                 ? 'MediaPipe extracts 21 normalized 3D landmarks per frame.'
-                : 'Inspect captured landmarks from datasets/stage1_static/real_hand_landmarks.csv.'}
+                : mode === 'image'
+                  ? 'Supports JPG, PNG, or WebP images with a clear hand pose.'
+                  : 'Inspect captured landmarks from datasets/stage1_static/real_hand_landmarks.csv.'}
             </p>
           </div>
         </div>

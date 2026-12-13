@@ -2,7 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 import { Camera, Download, PlusCircle } from 'lucide-react';
 import { downloadCsvApi, saveSampleApi, validateDatasetApi } from '../lib/api';
 import { landmarksToFeatures } from '../lib/handTracker';
-import { STAGE1_LABELS, type Landmark3D, type Stage1Label } from '../types/signbridge';
+import { STAGE1_LABELS, type AuthStatus, type Landmark3D, type Stage1Label } from '../types/signbridge';
+import { AdminAccessBar } from './AdminAccessBar';
 import { HandViewport } from './HandViewport';
 
 interface CapturedLogItem {
@@ -19,6 +20,8 @@ interface CollectDataTabProps {
   onVideoReady: (videoEl: HTMLVideoElement | null) => void;
   onStartWebcam: () => void;
   onDatasetMutated: () => void;
+  authStatus: AuthStatus | null;
+  onAuthChanged: () => void;
 }
 
 export function CollectDataTab({
@@ -29,6 +32,8 @@ export function CollectDataTab({
   onVideoReady,
   onStartWebcam,
   onDatasetMutated,
+  authStatus,
+  onAuthChanged,
 }: CollectDataTabProps) {
   const [selectedLabel, setSelectedLabel] = useState<Stage1Label>('OPEN_PALM');
   const [labelCounts, setLabelCounts] = useState<Record<string, number>>({});
@@ -58,6 +63,10 @@ export function CollectDataTab({
 
   const handleCapture = useCallback(async () => {
     if (saving) return;
+    if (!authStatus?.authenticated) {
+      setError('Unlock Admin access above before recording samples to the dataset.');
+      return;
+    }
     if (!liveLandmarks) {
       setError('No hand detected. Start the camera and hold your hand in frame before capturing.');
       return;
@@ -81,7 +90,7 @@ export function CollectDataTab({
     } finally {
       setSaving(false);
     }
-  }, [saving, liveLandmarks, selectedLabel, onDatasetMutated]);
+  }, [saving, authStatus, liveLandmarks, selectedLabel, onDatasetMutated]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -107,7 +116,7 @@ export function CollectDataTab({
   }, [handleCapture]);
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-6">
       <div>
         <h1
           className="text-3xl sm:text-4xl font-medium tracking-[-0.02em] text-[#122620]"
@@ -117,11 +126,17 @@ export function CollectDataTab({
         </h1>
       </div>
 
+      <AdminAccessBar
+        authStatus={authStatus}
+        onAuthChanged={onAuthChanged}
+        actionScope="sample capture & CSV export"
+      />
+
       <div className="grid grid-cols-1 lg:grid-cols-[340px_1fr] gap-8 items-start">
         <aside className="glass-surface rounded-sm p-6 space-y-5">
           <div>
             <h2 className="text-sm font-semibold text-[#122620]">Pose Labels</h2>
-            <p className="text-xs text-[#122620]/68 mt-1.5 leading-relaxed">
+            <p className="text-xs text-[#122620]/78 mt-1.5 leading-relaxed">
               Press keys 1–9 or 0 to select a Stage 1 hand pose, then press Space to append 63
               normalized coordinates to real_hand_landmarks.csv.
             </p>
@@ -147,7 +162,7 @@ export function CollectDataTab({
                       className={`font-mono text-[11px] px-1.5 py-0.5 rounded-[2px] ${
                         active
                           ? 'bg-[#EFECE6]/15 text-[#EFECE6]'
-                          : 'bg-[#EFECE6] border border-[#122620]/15 text-[#122620]/65'
+                          : 'bg-[#EFECE6] border border-[#122620]/15 text-[#122620]/78'
                       }`}
                     >
                       {item.key}
@@ -156,7 +171,7 @@ export function CollectDataTab({
                   </span>
                   <span
                     className={`font-mono tabular-nums text-[11px] ${
-                      active ? 'text-[#EFECE6]/75' : 'text-[#122620]/58'
+                      active ? 'text-[#EFECE6]/85' : 'text-[#122620]/75'
                     }`}
                   >
                     {count.toLocaleString()}
@@ -169,9 +184,9 @@ export function CollectDataTab({
           <div className="pt-4 border-t border-[#122620]/12 space-y-2.5">
             <button
               type="button"
-              disabled={saving || !liveLandmarks}
+              disabled={saving || !liveLandmarks || !authStatus?.authenticated}
               onClick={() => void handleCapture()}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 text-xs font-medium text-[#EFECE6] bg-[#C84322] rounded-[2px] hover:bg-[#AE371A] disabled:bg-[#122620]/20 disabled:text-[#122620]/50 transition-colors whitespace-nowrap cursor-pointer"
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 text-xs font-medium text-[#EFECE6] bg-[#C84322] rounded-[2px] hover:bg-[#AE371A] disabled:bg-[#122620]/20 disabled:text-[#122620]/70 transition-colors whitespace-nowrap cursor-pointer"
             >
               <PlusCircle className="w-4 h-4" />
               {saving ? 'Saving Sample...' : `Capture ${selectedLabel} (Space)`}
@@ -190,13 +205,14 @@ export function CollectDataTab({
 
             <button
               type="button"
+              disabled={!authStatus?.authenticated}
               onClick={() => {
                 setError(null);
                 downloadCsvApi('real', 'real_hand_landmarks.csv').catch((err) =>
                   setError(err instanceof Error ? err.message : 'Export failed')
                 );
               }}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-medium text-[#122620]/82 border border-[#122620]/16 rounded-[2px] hover:border-[#122620]/45 transition-colors whitespace-nowrap cursor-pointer"
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-medium text-[#122620]/88 border border-[#122620]/20 rounded-[2px] hover:border-[#122620]/50 disabled:opacity-45 transition-colors whitespace-nowrap cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
               Export CSV ({totalSamples.toLocaleString()})
@@ -206,12 +222,18 @@ export function CollectDataTab({
 
         <div className="space-y-6 min-w-0">
           {(error || webcamError) && (
-            <div className="glass-surface border-[#C84322]/40 text-[#C84322] rounded-sm px-4 py-2.5 text-xs">
+            <div
+              role="alert"
+              className="glass-surface border-[#C84322]/40 text-[#B53718] rounded-sm px-4 py-2.5 text-xs font-medium"
+            >
               {error || webcamError}
             </div>
           )}
           {feedback && !error && (
-            <div className="glass-surface border-[#122620]/25 text-[#122620] rounded-sm px-4 py-2.5 text-xs font-mono">
+            <div
+              aria-live="polite"
+              className="glass-surface border-[#122620]/25 text-[#122620] rounded-sm px-4 py-2.5 text-xs font-mono"
+            >
               {feedback}
             </div>
           )}
@@ -225,7 +247,9 @@ export function CollectDataTab({
             overlayTitle={selectedLabel}
             overlaySubtitle={
               liveLandmarks
-                ? 'Hand detected — press Space to append sample'
+                ? authStatus?.authenticated
+                  ? 'Hand detected — press Space to append sample'
+                  : 'Unlock Admin access above to save sample'
                 : 'Position one hand clearly in camera frame'
             }
             statusLabel={liveLandmarks ? 'Ready to capture' : 'No hand detected'}
@@ -236,12 +260,12 @@ export function CollectDataTab({
           <section className="glass-surface rounded-sm">
             <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#122620]/12">
               <h3 className="text-xs font-semibold text-[#122620]">Session Capture Log</h3>
-              <span className="text-xs font-mono tabular-nums text-[#122620]/60">
+              <span className="text-xs font-mono tabular-nums text-[#122620]/75">
                 {sessionLog.length} captured this session
               </span>
             </div>
             {sessionLog.length === 0 ? (
-              <div className="px-5 py-6 text-xs text-[#122620]/65 leading-relaxed">
+              <div className="px-5 py-6 text-xs text-[#122620]/75 leading-relaxed">
                 Captured samples appear here and are immediately appended to
                 datasets/stage1_static/real_hand_landmarks.csv. Retrain the Random Forest on the
                 Train tab after collecting new samples.
@@ -254,7 +278,7 @@ export function CollectDataTab({
                     className="flex items-center justify-between px-5 py-2.5 text-xs font-mono"
                   >
                     <span className="font-semibold text-[#122620]">{entry.label}</span>
-                    <span className="text-[#122620]/62 tabular-nums">
+                    <span className="text-[#122620]/75 tabular-nums">
                       Class total: {entry.totalForLabel} ·{' '}
                       {new Date(entry.timestamp).toLocaleTimeString()}
                     </span>

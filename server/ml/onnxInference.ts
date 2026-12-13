@@ -175,6 +175,23 @@ export class OnnxInferenceManager {
 
   public async getStatus(): Promise<OnnxRuntimeStatus> {
     await this.ensureInitialized();
+    // Re-probe any unready slot in case weights were uploaded without restarting Node
+    if (this.metadata) {
+      if (!this.stage1Slot.status.ready) {
+        this.stage1Slot = await this.loadSlot(
+          STAGE1_MODEL_FILE,
+          STAGE1_DATA_FILE,
+          this.metadata.stage1.classes.length
+        );
+      }
+      if (!this.stage2Slot.status.ready) {
+        this.stage2Slot = await this.loadSlot(
+          STAGE2_MODEL_FILE,
+          STAGE2_DATA_FILE,
+          this.metadata.stage2.classes.length
+        );
+      }
+    }
     const meta = this.metadata;
     return {
       metadataLoaded: meta !== null,
@@ -239,6 +256,8 @@ export class OnnxInferenceManager {
       this.metadata.stage2.features_per_frame ?? STAGE2_FEATURES_PER_FRAME;
     const { sequenceData, length } = packStage2Sequence(frames, maxFrames, featuresPerFrame);
 
+    const seqInputName = this.stage2Slot.session.inputNames[0] ?? 'sequence';
+    const lenInputName = this.stage2Slot.session.inputNames[1] ?? 'lengths';
     const sequenceTensor = new ort.Tensor('float32', sequenceData, [
       1,
       maxFrames,
@@ -247,8 +266,8 @@ export class OnnxInferenceManager {
     const lengthsTensor = new ort.Tensor('int64', BigInt64Array.from([BigInt(length)]), [1]);
 
     const outputs = await this.stage2Slot.session.run({
-      sequence: sequenceTensor,
-      lengths: lengthsTensor,
+      [seqInputName]: sequenceTensor,
+      [lenInputName]: lengthsTensor,
     });
     const outputName = this.stage2Slot.session.outputNames[0] ?? 'logits';
     const logitsTensor = outputs[outputName];

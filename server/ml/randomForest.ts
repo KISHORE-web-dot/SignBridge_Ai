@@ -1,3 +1,4 @@
+import { normalizeStage1Landmarks } from '../../src/lib/onnxPreprocess.ts';
 import type {
   ClassMetrics,
   ModelEvaluation,
@@ -13,6 +14,55 @@ interface TreeNode {
   left?: TreeNode;
   right?: TreeNode;
   probabilities?: number[];
+}
+
+const MIN_PALM_SCALE = 1e-4;
+const MAX_NORMALIZED_COORD = 15.0;
+const BURST_GAP_MS = 2000;
+
+export function validateAndNormalizeStage1Features(features: number[]): {
+  valid: boolean;
+  reason?: string;
+  normalized?: Float32Array;
+} {
+  if (!Array.isArray(features) || features.length !== 63) {
+    return {
+      valid: false,
+      reason: `Expected 63 features, received ${Array.isArray(features) ? features.length : 0}`,
+    };
+  }
+  if (!features.every((v) => typeof v === 'number' && Number.isFinite(v))) {
+    return { valid: false, reason: 'Landmark vector contains NaN or non-finite values.' };
+  }
+
+  // Reject vectors where >5 landmarks are exact raw origin (0,0,0) indicating missing tracking
+  let zeroTriples = 0;
+  for (let i = 0; i < 21; i++) {
+    const b = i * 3;
+    if (features[b] === 0 && features[b + 1] === 0 && features[b + 2] === 0) {
+      zeroTriples++;
+    }
+  }
+  if (zeroTriples > 5) {
+    return { valid: false, reason: 'Hand landmark vector is degenerate or mostly missing.' };
+  }
+
+  const wx = features[0];
+  const wy = features[1];
+  const wz = features[2];
+  const palmScale = Math.hypot(features[27] - wx, features[28] - wy, features[29] - wz);
+  if (palmScale < MIN_PALM_SCALE) {
+    return { valid: false, reason: 'Hand palm scale is too small or zero-norm.' };
+  }
+
+  const normalized = normalizeStage1Landmarks(features);
+  for (let i = 0; i < normalized.length; i++) {
+    if (!Number.isFinite(normalized[i]) || Math.abs(normalized[i]) > MAX_NORMALIZED_COORD) {
+      return { valid: false, reason: 'Normalized landmarks exceed valid anatomical bounds.' };
+    }
+  }
+
+  return { valid: true, normalized };
 }
 
 function mulberry32(seed: number): () => number {
@@ -49,17 +99,30 @@ export class RandomForestModel {
 
   public predictProba(features: number[]): PredictionResult {
     const start = performance.now();
-    if (features.length !== this.numFeatures) {
-      throw new Error(`Expected ${this.numFeatures} features, received ${features.length}`);
+    if (!Array.isArray(features) || features.length !== this.numFeatures) {
+      throw new Error(`Expected ${this.numFeatures} features, received ${Array.isArray(features) ? features.length : 0}`);
     }
 
+    const check = validateAndNormalizeStage1Features(features);
+    if (!check.valid || !check.normalized) {
+      const inferenceMs = Math.max(0.05, performance.now() - start);
+      return {
+        predictedLabel: 'UNKNOWN',
+        confidence: 0,
+        probabilities: this.classes.map((label) => ({ label, probability: 0 })),
+        modelId: this.modelId,
+        inferenceMs,
+      };
+    }
+
+    const normFeatures = check.normalized;
     const numClasses = this.classes.length;
     const avgProbs = new Float64Array(numClasses);
 
     for (let t = 0; t < this.trees.length; t++) {
       let node = this.trees[t];
       while (!node.leaf) {
-        const val = features[node.featureIndex!];
+        const val = normFeatures[node.featureIndex!];
         node = val <= node.threshold! ? node.left! : node.right!;
       }
       const leafProbs = node.probabilities!;
@@ -100,62 +163,145 @@ export function trainRandomForest(
   config: TrainRequestConfig
 ): RandomForestModel {
   const startTime = performance.now();
-  const validSamples = samples.filter(
-    (s) => s.label && s.features.length === 63 && s.features.every((v) => Number.isFinite(v))
-  );
-
-  if (validSamples.length < 20) {
-    throw new Error('At least 20 valid samples are required to train the model.');
+  const validItems: Array<{ sample: SampleRecord; normalized: Float32Array }> = [];
+  for (const s of samples) {
+    if (!s.label) continue;
+    const check = validateAndNormalizeStage1Features(s.features);
+    if (check.valid && check.normalized) {
+      validItems.push({ sample: s, normalized: check.normalized });
+    }
   }
 
-  const classes = Array.from(new Set(validSamples.map((s) => s.label))).sort();
+  if (validItems.length < 20) {
+    throw new Error('At least 20 valid non-degenerate samples are required to train the model.');
+  }
+
+  const classes = Array.from(new Set(validItems.map((v) => v.sample.label))).sort();
   const numClasses = classes.length;
   const numFeatures = 63;
   const classToIndex = new Map<string, number>();
   classes.forEach((cls, i) => classToIndex.set(cls, i));
 
-  // Stratified train/test split (matching random_state=42, stratify=y)
+  // Detect real ISO timestamps vs numeric sequential IDs to choose burst-grouped splitting
   const rng = mulberry32(42);
   const byClass: number[][] = Array.from({ length: numClasses }, () => []);
-  validSamples.forEach((s, idx) => {
-    byClass[classToIndex.get(s.label)!].push(idx);
+  let validIsoCount = 0;
+  validItems.forEach((item, idx) => {
+    byClass[classToIndex.get(item.sample.label)!].push(idx);
+    if (item.sample.timestamp && item.sample.timestamp.includes('-') && Number.isFinite(Date.parse(item.sample.timestamp))) {
+      validIsoCount++;
+    }
   });
 
+  const useTemporalBursts = validIsoCount >= validItems.length * 0.8;
   const trainIndices: number[] = [];
   const testIndices: number[] = [];
+  let totalBurstCount = 0;
+  let splitStrategy: ModelEvaluation['splitStrategy'] = 'stratified';
 
-  for (let c = 0; c < numClasses; c++) {
-    const arr = byClass[c];
-    for (let i = arr.length - 1; i > 0; i--) {
-      const j = Math.floor(rng() * (i + 1));
-      const tmp = arr[i];
-      arr[i] = arr[j];
-      arr[j] = tmp;
-    }
-    const nTest = Math.max(1, Math.round(arr.length * config.testSize));
-    for (let i = 0; i < arr.length; i++) {
-      if (i < nTest && arr.length > 1) {
-        testIndices.push(arr[i]);
+  if (useTemporalBursts) {
+    splitStrategy = 'burst-grouped';
+    for (let c = 0; c < numClasses; c++) {
+      const arr = byClass[c];
+      arr.sort((a, b) => Date.parse(validItems[a].sample.timestamp) - Date.parse(validItems[b].sample.timestamp));
+
+      // Group contiguous recording bursts (>2s gap starts a new burst)
+      const bursts: number[][] = [];
+      for (const idx of arr) {
+        const ts = Date.parse(validItems[idx].sample.timestamp);
+        const lastBurst = bursts[bursts.length - 1];
+        if (!lastBurst) {
+          bursts.push([idx]);
+        } else {
+          const prevTs = Date.parse(validItems[lastBurst[lastBurst.length - 1]].sample.timestamp);
+          if (ts - prevTs > BURST_GAP_MS) {
+            bursts.push([idx]);
+          } else {
+            lastBurst.push(idx);
+          }
+        }
+      }
+      totalBurstCount += bursts.length;
+
+      if (bursts.length >= 2) {
+        const targetTest = Math.max(1, Math.round(arr.length * config.testSize));
+        // Deterministic burst ordering keeping bursts intact (no intra-burst leakage)
+        // Prefer tail / medium bursts so largest training bursts stay in train if possible
+        const order = bursts.map((_, bi) => bi);
+        for (let i = order.length - 1; i > 0; i--) {
+          const j = Math.floor(rng() * (i + 1));
+          const tmp = order[i];
+          order[i] = order[j];
+          order[j] = tmp;
+        }
+        // Hold out whole bursts up to targetTest, ensuring at least 1 burst stays in train
+        let pickedTest = 0;
+        const selectedForTest = new Set<number>();
+        for (const bi of order) {
+          if (selectedForTest.size >= bursts.length - 1) break;
+          const bLen = bursts[bi].length;
+          if (pickedTest === 0 || pickedTest + bLen <= targetTest * 1.25) {
+            if (arr.length - (pickedTest + bLen) >= 5 || selectedForTest.size === 0) {
+              selectedForTest.add(bi);
+              pickedTest += bLen;
+            }
+          }
+          if (pickedTest >= targetTest) break;
+        }
+        if (selectedForTest.size === 0) {
+          selectedForTest.add(order[0]);
+        }
+        bursts.forEach((b, bi) => {
+          if (selectedForTest.has(bi)) {
+            testIndices.push(...b);
+          } else {
+            trainIndices.push(...b);
+          }
+        });
       } else {
-        trainIndices.push(arr[i]);
+        splitStrategy = 'chronological-block';
+        const nTest = Math.max(1, Math.round(arr.length * config.testSize));
+        const cut = Math.max(1, arr.length - nTest);
+        for (let i = 0; i < arr.length; i++) {
+          if (i >= cut && arr.length > 1) testIndices.push(arr[i]);
+          else trainIndices.push(arr[i]);
+        }
+      }
+    }
+  } else {
+    for (let c = 0; c < numClasses; c++) {
+      const arr = byClass[c];
+      for (let i = arr.length - 1; i > 0; i--) {
+        const j = Math.floor(rng() * (i + 1));
+        const tmp = arr[i];
+        arr[i] = arr[j];
+        arr[j] = tmp;
+      }
+      const nTest = Math.max(1, Math.round(arr.length * config.testSize));
+      for (let i = 0; i < arr.length; i++) {
+        if (i < nTest && arr.length > 1) {
+          testIndices.push(arr[i]);
+        } else {
+          trainIndices.push(arr[i]);
+        }
       }
     }
   }
 
-  // Pack training data into flat Float64Array for cache-friendly speed
+  // Pack normalized training data into flat Float64Array for cache-friendly speed
   const nTrain = trainIndices.length;
   const XTrain = new Float64Array(nTrain * numFeatures);
   const yTrain = new Int32Array(nTrain);
   const trainClassCounts = new Int32Array(numClasses);
 
   for (let i = 0; i < nTrain; i++) {
-    const s = validSamples[trainIndices[i]];
-    const clsIdx = classToIndex.get(s.label)!;
+    const item = validItems[trainIndices[i]];
+    const clsIdx = classToIndex.get(item.sample.label)!;
     yTrain[i] = clsIdx;
     trainClassCounts[clsIdx]++;
     const offset = i * numFeatures;
     for (let f = 0; f < numFeatures; f++) {
-      XTrain[offset + f] = s.features[f];
+      XTrain[offset + f] = item.normalized[f];
     }
   }
 
@@ -364,12 +510,14 @@ export function trainRandomForest(
   );
 
   for (let i = 0; i < testIndices.length; i++) {
-    const sample = validSamples[testIndices[i]];
+    const sample = validItems[testIndices[i]].sample;
     const trueIdx = classToIndex.get(sample.label)!;
     const pred = evaluatorModel.predictProba(sample.features);
-    const predIdx = classToIndex.get(pred.predictedLabel)!;
-    confusionMatrix[trueIdx][predIdx]++;
-    if (trueIdx === predIdx) correct++;
+    const predIdx = classToIndex.get(pred.predictedLabel);
+    if (predIdx !== undefined) {
+      confusionMatrix[trueIdx][predIdx]++;
+      if (trueIdx === predIdx) correct++;
+    }
   }
 
   const testSamplesCount = testIndices.length;
@@ -420,7 +568,7 @@ export function trainRandomForest(
     trainedAt: new Date().toISOString(),
     trainingDurationMs,
     config,
-    totalSamples: validSamples.length,
+    totalSamples: validItems.length,
     trainSamples: nTrain,
     testSamples: testSamplesCount,
     accuracy,
@@ -437,6 +585,9 @@ export function trainRandomForest(
     classes,
     classificationReport,
     confusionMatrix,
+    splitStrategy,
+    burstCount: useTemporalBursts ? totalBurstCount : undefined,
+    normalized: true,
   };
 
   return new RandomForestModel(tempModelId, classes, trees, numFeatures, evaluation);

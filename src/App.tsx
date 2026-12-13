@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, CameraOff } from 'lucide-react';
-import { fetchModelStatusApi, fetchOnnxStatusApi } from './lib/api';
+import { fetchAuthStatusApi, fetchModelStatusApi, fetchOnnxStatusApi } from './lib/api';
 import {
   detectStage2Landmarks,
   getHandLandmarker,
@@ -8,7 +8,7 @@ import {
   type Stage2FrameDetection,
 } from './lib/handTracker';
 import { getBrowserOnnxStatus } from './lib/onnxClient';
-import type { Landmark3D, ModelEvaluation, OnnxRuntimeStatus } from './types/signbridge';
+import type { AuthStatus, Landmark3D, ModelEvaluation, OnnxRuntimeStatus } from './types/signbridge';
 import { BrandLogo } from './components/BrandLogo';
 import { Preloader } from './components/Preloader';
 import { EditorialHero } from './components/EditorialHero';
@@ -33,6 +33,7 @@ export default function App() {
   const [modelEvaluation, setModelEvaluation] = useState<ModelEvaluation | null>(null);
   const [nodeOnnxStatus, setNodeOnnxStatus] = useState<OnnxRuntimeStatus | null>(null);
   const [browserOnnxStatus, setBrowserOnnxStatus] = useState<OnnxRuntimeStatus | null>(null);
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [datasetRefreshSignal, setDatasetRefreshSignal] = useState(0);
 
   // Shared webcam + MediaPipe HandLandmarker / PoseLandmarker state
@@ -48,6 +49,12 @@ export default function App() {
   const activeTabRef = useRef<TabKey>(activeTab);
   activeTabRef.current = activeTab;
 
+  const refreshAuthStatus = useCallback(() => {
+    fetchAuthStatusApi()
+      .then((res) => setAuthStatus(res))
+      .catch(() => {});
+  }, []);
+
   const refreshOnnxStatus = useCallback(() => {
     fetchOnnxStatusApi()
       .then((res) => setNodeOnnxStatus(res))
@@ -60,6 +67,7 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     refreshOnnxStatus();
+    refreshAuthStatus();
     fetchModelStatusApi()
       .then((evalRes) => {
         if (!cancelled) setModelEvaluation(evalRes);
@@ -78,7 +86,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [refreshOnnxStatus]);
+  }, [refreshOnnxStatus, refreshAuthStatus]);
 
   const stopWebcam = useCallback(() => {
     if (trackingRafRef.current) {
@@ -169,8 +177,15 @@ export default function App() {
                     poseLandmarker = pl;
                     return pl;
                   })
-                  .catch(() => {
+                  .catch((err) => {
                     poseLandmarkerPromise = null;
+                    if (!cancelled) {
+                      setWebcamError(
+                        err instanceof Error
+                          ? `PoseLandmarker failed to initialize: ${err.message}`
+                          : 'MediaPipe PoseLandmarker failed to initialize for Stage 2.'
+                      );
+                    }
                     return null as never;
                   });
               }
@@ -337,6 +352,7 @@ export default function App() {
               videoStream={videoStream}
               liveLandmarks={liveLandmarks}
               modelEvaluation={modelEvaluation}
+              stage1OnnxReady={Boolean(browserOnnxStatus?.stage1.ready)}
               onVideoReady={handleVideoReady}
               onOpenRecognize={() => setActiveTab('live')}
               onOpenTrain={() => setActiveTab('validate')}
@@ -347,71 +363,80 @@ export default function App() {
             <section className="border-t border-[#122620]/14 py-20">
               <div className="max-w-[1440px] mx-auto px-6 lg:px-12 grid grid-cols-1 md:grid-cols-3 gap-12 lg:gap-16">
                 <div className="space-y-3">
-                  <div className="text-xs font-mono tabular-nums text-[#122620]/55">01</div>
+                  <div className="text-xs font-mono tabular-nums text-[#122620]/75">01</div>
                   <h2
                     className="text-2xl font-medium text-[#122620]"
                     style={{ fontFamily: 'var(--font-display)' }}
                   >
-                    Live Landmark Inference
+                    Stage 1 Hand-Pose Studio
                   </h2>
-                  <p className="text-sm leading-relaxed text-[#122620]/75">
-                    Extracts 21 3D hand joints per frame and stabilizes predictions through a
-                    configurable 10-frame majority vote filter.
+                  <p className="text-sm leading-relaxed text-[#122620]/82">
+                    Extracts 21 3D hand joints from webcam, uploaded photos, or CSV samples across
+                    10 static hand poses with majority-vote smoothing and phrase building.
                   </p>
                   <button
                     type="button"
                     onClick={() => setActiveTab('live')}
-                    className="text-xs font-medium text-[#122620] underline underline-offset-4 decoration-[#122620]/30 hover:decoration-[#C84322] cursor-pointer pt-1"
+                    className="text-xs font-medium text-[#122620] underline underline-offset-4 decoration-[#122620]/40 hover:decoration-[#C84322] cursor-pointer pt-1"
                   >
                     Open Live Recognition
                   </button>
                 </div>
 
                 <div className="space-y-3">
-                  <div className="text-xs font-mono tabular-nums text-[#122620]/55">02</div>
+                  <div className="text-xs font-mono tabular-nums text-[#122620]/75">02</div>
                   <h2
                     className="text-2xl font-medium text-[#122620]"
                     style={{ fontFamily: 'var(--font-display)' }}
                   >
                     Real Sample Collection
                   </h2>
-                  <p className="text-sm leading-relaxed text-[#122620]/75">
-                    Record labeled 63-feature hand poses directly into your Stage 1 CSV dataset
-                    using single-key shortcuts for rapid capture.
+                  <p className="text-sm leading-relaxed text-[#122620]/82">
+                    Record labeled 63-feature static hand poses directly into your Stage 1 CSV
+                    dataset using single-key shortcuts for rapid capture.
                   </p>
                   <button
                     type="button"
                     onClick={() => setActiveTab('collect')}
-                    className="text-xs font-medium text-[#122620] underline underline-offset-4 decoration-[#122620]/30 hover:decoration-[#C84322] cursor-pointer pt-1"
+                    className="text-xs font-medium text-[#122620] underline underline-offset-4 decoration-[#122620]/40 hover:decoration-[#C84322] cursor-pointer pt-1"
                   >
                     Collect Hand Samples
                   </button>
                 </div>
 
                 <div className="space-y-3">
-                  <div className="text-xs font-mono tabular-nums text-[#122620]/55">03</div>
+                  <div className="text-xs font-mono tabular-nums text-[#122620]/75">03</div>
                   <h2
                     className="text-2xl font-medium text-[#122620]"
                     style={{ fontFamily: 'var(--font-display)' }}
                   >
-                    Validation &amp; ISL Manifest
+                    Validation &amp; Stage 2 ISL
                   </h2>
-                  <p className="text-sm leading-relaxed text-[#122620]/75">
+                  <p className="text-sm leading-relaxed text-[#122620]/82">
                     Audit{' '}
                     {modelEvaluation
-                      ? `${modelEvaluation.totalSamples.toLocaleString()} samples (${(
+                      ? `${modelEvaluation.totalSamples.toLocaleString()} Stage 1 samples (${(
                           modelEvaluation.accuracy * 100
-                        ).toFixed(1)}% accuracy)`
-                      : 'Stage 1 data'}{' '}
-                    with confusion matrices, and log Stage 2 ISL video sequences.
+                        ).toFixed(1)}% ${modelEvaluation.splitStrategy ?? 'RF'} accuracy)`
+                      : 'Stage 1 data'}
+                    , verify Stage 1 ONNX MLP, and inspect the 262-sign Stage 2 ISL BiGRU pipeline.
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('validate')}
-                    className="text-xs font-medium text-[#122620] underline underline-offset-4 decoration-[#122620]/30 hover:decoration-[#C84322] cursor-pointer pt-1"
-                  >
-                    Validate &amp; Train Model
-                  </button>
+                  <div className="flex flex-wrap items-center gap-5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('validate')}
+                      className="text-xs font-medium text-[#122620] underline underline-offset-4 decoration-[#122620]/40 hover:decoration-[#C84322] cursor-pointer"
+                    >
+                      Validate &amp; Train
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('stage2')}
+                      className="text-xs font-medium text-[#122620] underline underline-offset-4 decoration-[#122620]/40 hover:decoration-[#C84322] cursor-pointer"
+                    >
+                      Stage 2 ISL (262 signs)
+                    </button>
+                  </div>
                 </div>
               </div>
             </section>
@@ -445,6 +470,8 @@ export default function App() {
               onVideoReady={handleVideoReady}
               onStartWebcam={() => void startWebcam()}
               onDatasetMutated={() => setDatasetRefreshSignal((n) => n + 1)}
+              authStatus={authStatus}
+              onAuthChanged={refreshAuthStatus}
             />
           </div>
         )}
@@ -455,6 +482,11 @@ export default function App() {
               modelEvaluation={modelEvaluation}
               onModelTrained={(evalRes) => setModelEvaluation(evalRes)}
               refreshSignal={datasetRefreshSignal}
+              nodeOnnxStatus={nodeOnnxStatus}
+              browserOnnxStatus={browserOnnxStatus}
+              onRefreshOnnxStatus={refreshOnnxStatus}
+              authStatus={authStatus}
+              onAuthChanged={refreshAuthStatus}
             />
           </div>
         )}
@@ -472,6 +504,8 @@ export default function App() {
               nodeOnnxStatus={nodeOnnxStatus}
               browserOnnxStatus={browserOnnxStatus}
               onRefreshOnnxStatus={refreshOnnxStatus}
+              authStatus={authStatus}
+              onAuthChanged={refreshAuthStatus}
             />
           </div>
         )}
@@ -479,7 +513,7 @@ export default function App() {
 
       {/* Quiet Editorial Footer */}
       <footer className="relative z-10 border-t border-[#122620]/12 py-7">
-        <div className="max-w-[1440px] mx-auto px-6 lg:px-12 flex flex-wrap items-center justify-between gap-4 text-xs text-[#122620]/62">
+        <div className="max-w-[1440px] mx-auto px-6 lg:px-12 flex flex-wrap items-center justify-between gap-4 text-xs text-[#122620]/78">
           <span style={{ fontFamily: 'var(--font-display)' }} className="text-sm text-[#122620]">
             SignBridge AI
           </span>

@@ -1,5 +1,6 @@
 import * as ort from 'onnxruntime-web';
 import {
+  isStage1Degenerate,
   normalizeStage1Landmarks,
   ONNX_MODEL_FILES,
   packStage2Sequence,
@@ -206,6 +207,15 @@ export async function predictStage1BrowserOnnx(features: number[]): Promise<Pred
   }
 
   const start = performance.now();
+  if (isStage1Degenerate(features)) {
+    return {
+      predictedLabel: 'UNKNOWN',
+      confidence: 0,
+      probabilities: meta.stage1.classes.map((label) => ({ label, probability: 0 })),
+      modelId: `${ONNX_MODEL_FILES.stage1Model} (ort-web)`,
+      inferenceMs: Number((performance.now() - start).toFixed(2)),
+    };
+  }
   const normalized = normalizeStage1Landmarks(features);
   const inputName = slot.session.inputNames[0] ?? 'landmarks';
   const outputName = slot.session.outputNames[0] ?? 'logits';

@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import * as ort from 'onnxruntime-node';
 import {
+  isStage1Degenerate,
   normalizeStage1Landmarks,
   ONNX_MODEL_FILES,
   packStage2Sequence,
@@ -179,15 +180,15 @@ export class OnnxInferenceManager {
     if (this.metadata) {
       if (!this.stage1Slot.status.ready) {
         this.stage1Slot = await this.loadSlot(
-          STAGE1_MODEL_FILE,
-          STAGE1_DATA_FILE,
+          ONNX_MODEL_FILES.stage1Model,
+          ONNX_MODEL_FILES.stage1Data,
           this.metadata.stage1.classes.length
         );
       }
       if (!this.stage2Slot.status.ready) {
         this.stage2Slot = await this.loadSlot(
-          STAGE2_MODEL_FILE,
-          STAGE2_DATA_FILE,
+          ONNX_MODEL_FILES.stage2Model,
+          ONNX_MODEL_FILES.stage2Data,
           this.metadata.stage2.classes.length
         );
       }
@@ -222,6 +223,15 @@ export class OnnxInferenceManager {
     }
 
     const start = performance.now();
+    if (isStage1Degenerate(features)) {
+      return {
+        predictedLabel: 'UNKNOWN',
+        confidence: 0,
+        probabilities: this.metadata.stage1.classes.map((label) => ({ label, probability: 0 })),
+        modelId: `${ONNX_MODEL_FILES.stage1Model} (ort-node)`,
+        inferenceMs: Number((performance.now() - start).toFixed(2)),
+      };
+    }
     const normalized = normalizeStage1Landmarks(features);
     const inputName = this.stage1Slot.session.inputNames[0] ?? 'landmarks';
     const outputName = this.stage1Slot.session.outputNames[0] ?? 'logits';

@@ -22,9 +22,13 @@
   - Whole recording bursts are assigned atomically to either train or test splits (falling back to chronological-block hold-out for single-burst classes, and stratified splitting only for synthetic non-timestamped rows).
 - **Verification:** Initial boot and manual retraining on `real_hand_landmarks.csv` (5,737 rows, 79 bursts) report `splitStrategy: "burst-grouped"`, `normalized: true`, `64.96%` unseen-burst test accuracy, and `64.37%` Macro F1 — an honest measure of cross-session generalization.
 
-### 1.3 ONNX External Weight Blocker Diagnostics (`server.ts`)
-- **Root Cause:** Both `public/models/stage1_hand_pose_mlp.onnx` and `public/models/stage2_isl_bigru.onnx` lack their required external weight binaries (`*.onnx.data`), and ONNX inference endpoints previously returned HTTP `500`.
-- **Repair:** Updated `/api/predict` (`engine === 'onnx'`), `/api/onnx/predict/stage1`, and `/api/onnx/predict/stage2` to return HTTP `503 Service Unavailable` with explicit missing-artifact diagnostics (`Missing external weights file ...`). Did **not** fabricate weights.
+### 1.3 ONNX Runtime Restoration, Parity & Degenerate-Hand OOD Guard (`server/ml/onnxInference.ts`, `src/lib/onnxClient.ts`, `src/lib/onnxPreprocess.ts`)
+- **Root Cause:** After uploading `public/models/stage1_hand_pose_mlp.onnx.data` and `public/models/stage2_isl_bigru.onnx.data`, `server/ml/onnxInference.ts` (`getStatus()`) still referenced removed `STAGE1_*`/`STAGE2_*` constants, and `normalizeStage1Landmarks()` fell back to `scale = 1.0` on all-zero vectors (causing Stage 1 ONNX to predict `THUMB_DOWN` at 70.1% confidence).
+- **Repair & Verification:**
+  - Updated `getStatus()` in `server/ml/onnxInference.ts` to use `ONNX_MODEL_FILES.*`.
+  - Added `isStage1Degenerate()` in `src/lib/onnxPreprocess.ts` and guarded both `predictStage1()` (`ort-node`) and `predictStage1BrowserOnnx()` (`ort-web`) to return `UNKNOWN` (`confidence: 0`) for zeroed/collapsed landmarks (`palmScale < 1e-4 || spread < 1e-4`).
+  - Verified both Stage 1 MLP (10 classes) and Stage 2 BiGRU (262 classes) load and run cleanly with numerical parity across Node (`onnxruntime-node`) and Headless Chromium (`onnxruntime-web`).
+  - Fixed narrow mobile (`390x844`) horizontal overflow (`38px`) in `src/components/LiveRecognitionTab.tsx` and wrapped manifest header controls in `src/components/Stage2IslTab.tsx`.
 
 ---
 

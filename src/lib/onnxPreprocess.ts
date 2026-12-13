@@ -58,6 +58,39 @@ export function normalizeStage1Landmarks(features: number[]): Float32Array {
   return out;
 }
 
+/**
+ * Returns true when 63 Stage 1 features represent a degenerate, zeroed, or
+ * collapsed non-hand geometry (non-finite values, tiny palm span, or near-zero spread).
+ */
+export function isStage1Degenerate(features: number[]): boolean {
+  if (!Array.isArray(features) || features.length !== STAGE1_FEATURE_COUNT) {
+    return true;
+  }
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < 21; i++) {
+    const x = features[i * 3];
+    const y = features[i * 3 + 1];
+    const z = features[i * 3 + 2];
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+      return true;
+    }
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  const palmScale = Math.hypot(
+    features[27] - features[0],
+    features[28] - features[1],
+    features[29] - features[2]
+  );
+  const spread = Math.hypot(maxX - minX, maxY - minY);
+  return palmScale < 1e-4 || spread < 1e-4;
+}
+
 function appendLandmarkTriples(
   out: number[],
   landmarks: Landmark3D[] | null | undefined,

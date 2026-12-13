@@ -1048,7 +1048,7 @@ export function Stage2IslTab({
         </form>
 
         <section className="glass-surface rounded-sm overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-[#122620]/12 flex items-center justify-between gap-4">
+          <div className="px-5 py-3.5 border-b border-[#122620]/12 flex flex-wrap items-center justify-between gap-3">
             <h3 className="text-sm font-semibold text-[#122620]">
               ISL Video Manifest (isl_video_manifest_template.csv)
             </h3>

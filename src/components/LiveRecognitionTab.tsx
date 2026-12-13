@@ -1068,8 +1068,8 @@ export function LiveRecognitionTab({
             </div>
           </section>
 
-          <section className="glass-surface rounded-sm">
-            <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#122620]/12">
+          <section className="glass-surface rounded-sm overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-b border-[#122620]/12">
               <div className="flex items-center gap-1 bg-[#122620]/6 p-1 rounded-[2px]">
                 <button
                   type="button"

@@ -1,0 +1,457 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Camera, CameraOff } from 'lucide-react';
+import { fetchModelStatusApi } from './lib/api';
+import { getHandLandmarker } from './lib/handTracker';
+import type { Landmark3D, ModelEvaluation } from './types/signbridge';
+import { BrandLogo } from './components/BrandLogo';
+import { Preloader } from './components/Preloader';
+import { EditorialHero } from './components/EditorialHero';
+import { LiveRecognitionTab } from './components/LiveRecognitionTab';
+import { CollectDataTab } from './components/CollectDataTab';
+import { ValidateTrainTab } from './components/ValidateTrainTab';
+import { Stage2IslTab } from './components/Stage2IslTab';
+
+type TabKey = 'home' | 'live' | 'collect' | 'validate' | 'stage2';
+
+const NAV_LINKS: Array<{ id: TabKey; label: string }> = [
+  { id: 'home', label: 'Overview' },
+  { id: 'live', label: 'Recognize' },
+  { id: 'collect', label: 'Collect' },
+  { id: 'validate', label: 'Train' },
+  { id: 'stage2', label: 'Stage 2 ISL' },
+];
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<TabKey>('home');
+  const [revealReady, setRevealReady] = useState(false);
+  const [modelEvaluation, setModelEvaluation] = useState<ModelEvaluation | null>(null);
+  const [datasetRefreshSignal, setDatasetRefreshSignal] = useState(0);
+
+  // Shared webcam + MediaPipe HandLandmarker state
+  const [webcamActive, setWebcamActive] = useState(false);
+  const [webcamLoading, setWebcamLoading] = useState(false);
+  const [webcamError, setWebcamError] = useState<string | null>(null);
+  const [videoStream, setVideoStream] = useState<MediaStream | null>(null);
+  const [liveLandmarks, setLiveLandmarks] = useState<Landmark3D[] | null>(null);
+
+  const activeVideoRef = useRef<HTMLVideoElement | null>(null);
+  const trackingRafRef = useRef<number>(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchModelStatusApi()
+      .then((evalRes) => {
+        if (!cancelled) setModelEvaluation(evalRes);
+      })
+      .catch(() => {
+        window.setTimeout(() => {
+          if (cancelled) return;
+          fetchModelStatusApi()
+            .then((res) => {
+              if (!cancelled) setModelEvaluation(res);
+            })
+            .catch(() => {});
+        }, 1500);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const stopWebcam = useCallback(() => {
+    if (trackingRafRef.current) {
+      cancelAnimationFrame(trackingRafRef.current);
+      trackingRafRef.current = 0;
+    }
+    setVideoStream((prev) => {
+      prev?.getTracks().forEach((track) => track.stop());
+      return null;
+    });
+    setWebcamActive(false);
+    setLiveLandmarks(null);
+  }, []);
+
+  const startWebcam = useCallback(async () => {
+    if (webcamActive || webcamLoading) return;
+    setWebcamLoading(true);
+    setWebcamError(null);
+
+    try {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('Webcam API is unavailable in this browser context.');
+      }
+
+      const [stream] = await Promise.all([
+        navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 960 }, height: { ideal: 600 }, facingMode: 'user' },
+          audio: false,
+        }),
+        getHandLandmarker(),
+      ]);
+
+      setVideoStream(stream);
+      setWebcamActive(true);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Unable to start webcam or initialize MediaPipe HandLandmarker.';
+      setWebcamError(
+        `${msg} You can still test live Random Forest inference using Recorded Sample mode.`
+      );
+      stopWebcam();
+    } finally {
+      setWebcamLoading(false);
+    }
+  }, [webcamActive, webcamLoading, stopWebcam]);
+
+  useEffect(() => {
+    return () => {
+      stopWebcam();
+    };
+  }, [stopWebcam]);
+
+  useEffect(() => {
+    if (!webcamActive) return;
+
+    let cancelled = false;
+    let lastVideoTime = -1;
+
+    const runDetection = async () => {
+      let landmarker;
+      try {
+        landmarker = await getHandLandmarker();
+      } catch (err) {
+        if (!cancelled) {
+          setWebcamError(
+            err instanceof Error ? err.message : 'MediaPipe HandLandmarker failed to initialize.'
+          );
+        }
+        return;
+      }
+
+      const tick = () => {
+        if (cancelled) return;
+        const video = activeVideoRef.current;
+        if (video && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+          lastVideoTime = video.currentTime;
+          try {
+            const results = landmarker.detectForVideo(video, performance.now());
+            if (results.landmarks && results.landmarks.length > 0) {
+              const firstHand = results.landmarks[0].map((pt) => ({
+                x: pt.x,
+                y: pt.y,
+                z: pt.z,
+              }));
+              setLiveLandmarks(firstHand);
+            } else {
+              setLiveLandmarks(null);
+            }
+          } catch {
+            // Skip occasional frame decode race
+          }
+        }
+        trackingRafRef.current = requestAnimationFrame(tick);
+      };
+
+      trackingRafRef.current = requestAnimationFrame(tick);
+    };
+
+    void runDetection();
+    return () => {
+      cancelled = true;
+      if (trackingRafRef.current) {
+        cancelAnimationFrame(trackingRafRef.current);
+        trackingRafRef.current = 0;
+      }
+    };
+  }, [webcamActive]);
+
+  const handleVideoReady = useCallback((videoEl: HTMLVideoElement | null) => {
+    activeVideoRef.current = videoEl;
+  }, []);
+
+  const handlePreloaderComplete = useCallback(() => {
+    setRevealReady(true);
+  }, []);
+
+  return (
+    <div className="min-h-screen flex flex-col physical-paper-backdrop text-[#122620]">
+      <Preloader onComplete={handlePreloaderComplete} />
+
+      {/* Simple, Uncomplicated 3-Zone Editorial Header with Original Logo */}
+      <header className="sticky top-0 z-30 glass-surface border-x-0 border-t-0">
+        <div className="max-w-[1440px] mx-auto px-6 lg:px-12 h-[4.5rem] flex items-center justify-between gap-8">
+          <a
+            href="#overview"
+            onClick={(e) => {
+              e.preventDefault();
+              setActiveTab('home');
+            }}
+            className="inline-flex items-center gap-2.5 text-[#122620] whitespace-nowrap shrink-0"
+          >
+            <BrandLogo className="w-7 h-7" />
+            <span
+              className="text-xl font-medium tracking-[-0.02em]"
+              style={{ fontFamily: 'var(--font-display)' }}
+            >
+              SignBridge
+            </span>
+          </a>
+
+          <nav
+            className="hidden md:flex items-center gap-8"
+            aria-label="Primary navigation"
+          >
+            {NAV_LINKS.map((link) => {
+              const isActive = activeTab === link.id;
+              return (
+                <button
+                  key={link.id}
+                  type="button"
+                  onClick={() => setActiveTab(link.id)}
+                  className={`text-sm font-medium transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer pb-0.5 border-b ${
+                    isActive
+                      ? 'text-[#122620] border-[#C84322]'
+                      : 'text-[#122620]/68 border-transparent hover:text-[#122620]'
+                  }`}
+                >
+                  {link.label}
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="shrink-0">
+            <button
+              type="button"
+              disabled={webcamLoading}
+              onClick={() => {
+                if (webcamActive) {
+                  stopWebcam();
+                } else {
+                  if (activeTab === 'validate' || activeTab === 'stage2') {
+                    setActiveTab('live');
+                  }
+                  void startWebcam();
+                }
+              }}
+              className={`inline-flex items-center gap-2 px-4 py-2.5 text-xs font-medium rounded-sm transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
+                webcamActive
+                  ? 'bg-[#122620] text-[#EFECE6] hover:bg-[#1B372E]'
+                  : 'border border-[#122620]/28 text-[#122620] hover:border-[#122620] hover:bg-[#122620] hover:text-[#EFECE6]'
+              } disabled:opacity-60`}
+            >
+              {webcamActive ? (
+                <>
+                  <CameraOff className="w-3.5 h-3.5" />
+                  Stop Camera
+                </>
+              ) : (
+                <>
+                  <Camera className="w-3.5 h-3.5" />
+                  {webcamLoading ? 'Starting...' : 'Start Camera'}
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Clean mobile nav row */}
+        <div className="md:hidden border-t border-[#122620]/10 px-6 py-2.5 flex items-center gap-5 overflow-x-auto">
+          {NAV_LINKS.map((link) => {
+            const isActive = activeTab === link.id;
+            return (
+              <button
+                key={link.id}
+                type="button"
+                onClick={() => setActiveTab(link.id)}
+                className={`text-xs font-medium whitespace-nowrap shrink-0 ${
+                  isActive ? 'text-[#C84322]' : 'text-[#122620]/70'
+                }`}
+              >
+                {link.label}
+              </button>
+            );
+          })}
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="relative z-10 flex-1">
+        {activeTab === 'home' && (
+          <>
+            <EditorialHero
+              revealReady={revealReady}
+              webcamActive={webcamActive}
+              videoStream={videoStream}
+              liveLandmarks={liveLandmarks}
+              modelEvaluation={modelEvaluation}
+              onVideoReady={handleVideoReady}
+              onOpenRecognize={() => setActiveTab('live')}
+              onOpenTrain={() => setActiveTab('validate')}
+              onStartWebcam={() => void startWebcam()}
+            />
+
+            {/* Uncluttered Editorial Pipeline Strip below the fold */}
+            <section className="border-t border-[#122620]/14 py-20">
+              <div className="max-w-[1440px] mx-auto px-6 lg:px-12 grid grid-cols-1 md:grid-cols-3 gap-12 lg:gap-16">
+                <div className="space-y-3">
+                  <div className="text-xs font-mono tabular-nums text-[#122620]/55">01</div>
+                  <h2
+                    className="text-2xl font-medium text-[#122620]"
+                    style={{ fontFamily: 'var(--font-display)' }}
+                  >
+                    Live Landmark Inference
+                  </h2>
+                  <p className="text-sm leading-relaxed text-[#122620]/75">
+                    Extracts 21 3D hand joints per frame and stabilizes predictions through a
+                    configurable 10-frame majority vote filter.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('live')}
+                    className="text-xs font-medium text-[#122620] underline underline-offset-4 decoration-[#122620]/30 hover:decoration-[#C84322] cursor-pointer pt-1"
+                  >
+                    Open Live Recognition
+                  </button>
+                </div>
+
+                <div className="space-y-3">
+                  <div className="text-xs font-mono tabular-nums text-[#122620]/55">02</div>
+                  <h2
+                    className="text-2xl font-medium text-[#122620]"
+                    style={{ fontFamily: 'var(--font-display)' }}
+                  >
+                    Real Sample Collection
+                  </h2>
+                  <p className="text-sm leading-relaxed text-[#122620]/75">
+                    Record labeled 63-feature hand poses directly into your Stage 1 CSV dataset
+                    using single-key shortcuts for rapid capture.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('collect')}
+                    className="text-xs font-medium text-[#122620] underline underline-offset-4 decoration-[#122620]/30 hover:decoration-[#C84322] cursor-pointer pt-1"
+                  >
+                    Collect Hand Samples
+                  </button>
+                </div>
+
+                <div className="space-y-3">
+                  <div className="text-xs font-mono tabular-nums text-[#122620]/55">03</div>
+                  <h2
+                    className="text-2xl font-medium text-[#122620]"
+                    style={{ fontFamily: 'var(--font-display)' }}
+                  >
+                    Validation &amp; ISL Manifest
+                  </h2>
+                  <p className="text-sm leading-relaxed text-[#122620]/75">
+                    Audit{' '}
+                    {modelEvaluation
+                      ? `${modelEvaluation.totalSamples.toLocaleString()} samples (${(
+                          modelEvaluation.accuracy * 100
+                        ).toFixed(1)}% accuracy)`
+                      : 'Stage 1 data'}{' '}
+                    with confusion matrices, and log Stage 2 ISL video sequences.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('validate')}
+                    className="text-xs font-medium text-[#122620] underline underline-offset-4 decoration-[#122620]/30 hover:decoration-[#C84322] cursor-pointer pt-1"
+                  >
+                    Validate &amp; Train Model
+                  </button>
+                </div>
+              </div>
+            </section>
+          </>
+        )}
+
+        {activeTab === 'live' && (
+          <div className="max-w-[1440px] w-full mx-auto px-6 lg:px-12 py-8">
+            <LiveRecognitionTab
+              webcamActive={webcamActive}
+              videoStream={videoStream}
+              liveLandmarks={liveLandmarks}
+              webcamError={webcamError}
+              onVideoReady={handleVideoReady}
+              onStartWebcam={() => void startWebcam()}
+              modelEvaluation={modelEvaluation}
+            />
+          </div>
+        )}
+
+        {activeTab === 'collect' && (
+          <div className="max-w-[1440px] w-full mx-auto px-6 lg:px-12 py-8">
+            <CollectDataTab
+              webcamActive={webcamActive}
+              videoStream={videoStream}
+              liveLandmarks={liveLandmarks}
+              webcamError={webcamError}
+              onVideoReady={handleVideoReady}
+              onStartWebcam={() => void startWebcam()}
+              onDatasetMutated={() => setDatasetRefreshSignal((n) => n + 1)}
+            />
+          </div>
+        )}
+
+        {activeTab === 'validate' && (
+          <div className="max-w-[1440px] w-full mx-auto px-6 lg:px-12 py-8">
+            <ValidateTrainTab
+              modelEvaluation={modelEvaluation}
+              onModelTrained={(evalRes) => setModelEvaluation(evalRes)}
+              refreshSignal={datasetRefreshSignal}
+            />
+          </div>
+        )}
+
+        {activeTab === 'stage2' && (
+          <div className="max-w-[1440px] w-full mx-auto px-6 lg:px-12 py-8">
+            <Stage2IslTab refreshSignal={datasetRefreshSignal} />
+          </div>
+        )}
+      </main>
+
+      {/* Quiet Editorial Footer */}
+      <footer className="relative z-10 border-t border-[#122620]/12 py-7">
+        <div className="max-w-[1440px] mx-auto px-6 lg:px-12 flex flex-wrap items-center justify-between gap-4 text-xs text-[#122620]/62">
+          <span style={{ fontFamily: 'var(--font-display)' }} className="text-sm text-[#122620]">
+            SignBridge AI
+          </span>
+          <div className="flex items-center gap-6">
+            <button
+              type="button"
+              onClick={() => setActiveTab('live')}
+              className="hover:text-[#122620] cursor-pointer"
+            >
+              Recognize
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('collect')}
+              className="hover:text-[#122620] cursor-pointer"
+            >
+              Collect
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('validate')}
+              className="hover:text-[#122620] cursor-pointer"
+            >
+              Train
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('stage2')}
+              className="hover:text-[#122620] cursor-pointer"
+            >
+              Stage 2 ISL
+            </button>
+          </div>
+        </div>
+      </footer>
+    </div>
+  );
+}

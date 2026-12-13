@@ -1,0 +1,177 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Fraunces", Georgia, "Times New Roman", serif;
+  --font-sans: "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Three-color editorial system:
+     1. Light neutral physical surface: #EFECE6 (Unbleached cotton paper / travertine)
+     2. Dark coloured typography & ink: #122620 (Deep architectural pine, Hue ~162deg)
+     3. Accent (>120deg away on color wheel): #C84322 (Vermilion cinnabar, Hue ~12deg — 150deg separation) */
+  --color-paper: #efece6;
+  --color-ink: #122620;
+  --color-accent: #c84322;
+}
+
+@layer base {
+  html {
+    background-color: #efece6;
+    color: #122620;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #efece6;
+    color: #122620;
+    overflow-x: hidden;
+  }
+}
+
+/* Tactile physical paper & honed travertine surface overlay (zero digital gradients) */
+.physical-paper-backdrop {
+  position: relative;
+  background-color: #efece6;
+}
+
+.physical-paper-backdrop::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background-image: url("./assets/images/paper_concrete_texture_1797160844068.jpg");
+  background-size: 170% auto;
+  background-position: center 22%;
+  background-repeat: repeat-y;
+  opacity: 0.24;
+  mix-blend-mode: multiply;
+}
+
+.physical-paper-backdrop::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0.055;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 240 240' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='paperNoise'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23paperNoise)'/%3E%3C/svg%3E");
+}
+
+/* Frosted architectural glass panel over physical paper */
+.glass-surface {
+  background-color: rgba(246, 243, 238, 0.76);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(18, 38, 32, 0.13);
+}
+
+/* Preloader curtain & hairline progress animations */
+@keyframes preloader-bar {
+  0% {
+    transform: scaleX(0);
+  }
+  100% {
+    transform: scaleX(1);
+  }
+}
+
+@keyframes preloader-stroke {
+  0% {
+    stroke-dashoffset: 180;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+.animate-preloader-bar {
+  transform-origin: left center;
+  animation: preloader-bar 720ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-preloader-stroke {
+  stroke-dasharray: 180;
+  stroke-dashoffset: 180;
+  animation: preloader-stroke 680ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* Layered text reveal + linear colourful light-up sweep */
+@keyframes reveal-rise {
+  0% {
+    transform: translateY(108%);
+    opacity: 0;
+  }
+  100% {
+    transform: translateY(0%);
+    opacity: 1;
+  }
+}
+
+@keyframes linear-lightup-sweep {
+  0% {
+    background-position: 115% 0;
+    opacity: 0.95;
+  }
+  72% {
+    opacity: 0.95;
+  }
+  100% {
+    background-position: -35% 0;
+    opacity: 0;
+  }
+}
+
+.reveal-line-base {
+  display: inline-block;
+  transform: translateY(108%);
+  opacity: 0;
+}
+
+.reveal-line-active {
+  animation: reveal-rise 860ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.reveal-lightup-overlay {
+  background-image: linear-gradient(
+    102deg,
+    transparent 0%,
+    transparent 26%,
+    #1f6f5b 38%,
+    #e07a32 48%,
+    #c84322 55%,
+    #f3b86c 62%,
+    transparent 74%,
+    transparent 100%
+  );
+  background-size: 260% 100%;
+  background-position: 115% 0;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  pointer-events: none;
+}
+
+.reveal-lightup-active {
+  animation: linear-lightup-sweep 1250ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reveal-line-base,
+  .reveal-line-active {
+    transform: none !important;
+    opacity: 1 !important;
+    animation: none !important;
+  }
+  .reveal-lightup-overlay,
+  .reveal-lightup-active {
+    display: none !important;
+  }
+  .animate-preloader-bar,
+  .animate-preloader-stroke {
+    animation: none !important;
+    transform: none !important;
+    stroke-dashoffset: 0 !important;
+  }
+}

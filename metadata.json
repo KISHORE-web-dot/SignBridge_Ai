@@ -1,0 +1,5 @@
+{
+  "name": "SignBridge AI",
+  "description": "Real-time hand landmark extraction, dataset validation, Random Forest training, and Indian Sign Language recognition workbench.",
+  "requestFramePermissions": ["camera"]
+}

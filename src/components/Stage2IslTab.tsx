@@ -1,12 +1,25 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Download, Plus } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { Camera, Download, Play, Plus, RotateCcw, Square } from 'lucide-react';
 import {
   addStage2ManifestApi,
   downloadCsvApi,
   fetchLabelsApi,
   fetchStage2ManifestApi,
+  predictOnnxStage2Api,
 } from '../lib/api';
-import type { LabelInventoryItem, Stage2ManifestRow } from '../types/signbridge';
+import {
+  drawPoseAndHandsSkeleton,
+  type Stage2FrameDetection,
+} from '../lib/handTracker';
+import { getBrowserModelsMetadata, predictStage2BrowserOnnx } from '../lib/onnxClient';
+import { STAGE2_MAX_FRAMES } from '../lib/onnxPreprocess';
+import type {
+  LabelInventoryItem,
+  OnnxRuntimeStatus,
+  Stage2Engine,
+  Stage2ManifestRow,
+  Stage2PredictionResult,
+} from '../types/signbridge';
 
 const STAGE2_CANDIDATE_LABELS = [
   'HELLO',
@@ -21,7 +34,47 @@ const STAGE2_CANDIDATE_LABELS = [
   'STOP',
 ];
 
-export function Stage2IslTab({ refreshSignal }: { refreshSignal: number }) {
+interface Stage2IslTabProps {
+  refreshSignal: number;
+  webcamActive: boolean;
+  videoStream: MediaStream | null;
+  liveStage2Frame: Stage2FrameDetection | null;
+  webcamError: string | null;
+  onVideoReady: (videoEl: HTMLVideoElement | null) => void;
+  onStartWebcam: () => void;
+  nodeOnnxStatus: OnnxRuntimeStatus | null;
+  browserOnnxStatus: OnnxRuntimeStatus | null;
+  onRefreshOnnxStatus: () => void;
+}
+
+export function Stage2IslTab({
+  refreshSignal,
+  webcamActive,
+  videoStream,
+  liveStage2Frame,
+  webcamError,
+  onVideoReady,
+  onStartWebcam,
+  nodeOnnxStatus,
+  browserOnnxStatus,
+  onRefreshOnnxStatus,
+}: Stage2IslTabProps) {
+  const [engine, setEngine] = useState<Stage2Engine>('onnx-web');
+  const [mirrored, setMirrored] = useState(true);
+  const [capturing, setCapturing] = useState(true);
+  const [autoPredict, setAutoPredict] = useState(true);
+  const [bufferFrames, setBufferFrames] = useState<number[][]>([]);
+  const [stage2Pred, setStage2Pred] = useState<Stage2PredictionResult | null>(null);
+  const [stage2Error, setStage2Error] = useState<string | null>(null);
+  const [stage2Classes, setStage2Classes] = useState<string[]>([]);
+  const [vocabFilter, setVocabFilter] = useState('');
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const inFlightRef = useRef(false);
+  const lastAutoPredictRef = useRef(0);
+  const autoEngineRef = useRef(false);
+
   const [labels, setLabels] = useState<LabelInventoryItem[]>([]);
   const [manifest, setManifest] = useState<Stage2ManifestRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -39,6 +92,120 @@ export function Stage2IslTab({ refreshSignal }: { refreshSignal: number }) {
   );
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    getBrowserModelsMetadata()
+      .then((meta) => setStage2Classes(meta.stage2.classes))
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (autoEngineRef.current) return;
+    if (browserOnnxStatus?.stage2.ready) {
+      setEngine('onnx-web');
+      autoEngineRef.current = true;
+    } else if (nodeOnnxStatus?.stage2.ready) {
+      setEngine('onnx-node');
+      autoEngineRef.current = true;
+    }
+  }, [browserOnnxStatus, nodeOnnxStatus]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (webcamActive && videoStream) {
+      video.srcObject = videoStream;
+      video.play().catch(() => {});
+      onVideoReady(video);
+    } else {
+      video.srcObject = null;
+      onVideoReady(null);
+    }
+  }, [webcamActive, videoStream, onVideoReady]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    let animId = 0;
+    const render = () => {
+      const width = canvas.width;
+      const height = canvas.height;
+      ctx.clearRect(0, 0, width, height);
+
+      if (webcamActive && videoRef.current && videoRef.current.readyState >= 2) {
+        ctx.save();
+        if (mirrored) {
+          ctx.translate(width, 0);
+          ctx.scale(-1, 1);
+        }
+        ctx.drawImage(videoRef.current, 0, 0, width, height);
+        ctx.restore();
+
+        if (liveStage2Frame) {
+          drawPoseAndHandsSkeleton(ctx, liveStage2Frame, width, height, mirrored);
+        }
+      } else {
+        ctx.fillStyle = '#122620';
+        ctx.fillRect(0, 0, width, height);
+      }
+
+      if (webcamActive && videoStream) {
+        animId = requestAnimationFrame(render);
+      }
+    };
+
+    render();
+    return () => {
+      if (animId) cancelAnimationFrame(animId);
+    };
+  }, [webcamActive, videoStream, liveStage2Frame, mirrored]);
+
+  const runStage2Sequence = useCallback(
+    async (frames: number[][]) => {
+      if (frames.length === 0 || inFlightRef.current) return;
+      inFlightRef.current = true;
+      try {
+        const res =
+          engine === 'onnx-web'
+            ? await predictStage2BrowserOnnx(frames)
+            : await predictOnnxStage2Api(frames);
+        setStage2Pred(res);
+        setStage2Error(null);
+      } catch (err) {
+        setStage2Error(err instanceof Error ? err.message : 'Stage 2 inference failed');
+      } finally {
+        inFlightRef.current = false;
+      }
+    },
+    [engine]
+  );
+
+  // Append incoming 225-feature frames to the 48-frame rolling window
+  useEffect(() => {
+    if (!webcamActive || !capturing || !liveStage2Frame) return;
+    const hasSignal =
+      liveStage2Frame.leftHand !== null ||
+      liveStage2Frame.rightHand !== null ||
+      liveStage2Frame.pose !== null;
+    if (!hasSignal) return;
+
+    setBufferFrames((prev) => {
+      const next = [...prev, liveStage2Frame.features225];
+      return next.length > STAGE2_MAX_FRAMES ? next.slice(-STAGE2_MAX_FRAMES) : next;
+    });
+  }, [webcamActive, capturing, liveStage2Frame]);
+
+  // Periodically classify when autoPredict is active and >= 12 frames are buffered
+  useEffect(() => {
+    if (!autoPredict || bufferFrames.length < 12) return;
+    const now = performance.now();
+    if (now - lastAutoPredictRef.current < 450) return;
+    lastAutoPredictRef.current = now;
+    void runStage2Sequence(bufferFrames);
+  }, [autoPredict, bufferFrames, runStage2Sequence]);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -95,6 +262,15 @@ export function Stage2IslTab({ refreshSignal }: { refreshSignal: number }) {
   const stage1Items = labels.filter((l) => l.stage === 'Stage 1');
   const stage2Items = labels.filter((l) => l.stage === 'Stage 2');
 
+  const activeOnnxSlot =
+    engine === 'onnx-web' ? browserOnnxStatus?.stage2 : nodeOnnxStatus?.stage2;
+
+  const filteredVocab = useMemo(() => {
+    const q = vocabFilter.trim().toLowerCase();
+    if (!q) return stage2Classes;
+    return stage2Classes.filter((cls) => cls.toLowerCase().includes(q));
+  }, [stage2Classes, vocabFilter]);
+
   return (
     <div className="space-y-8">
       <div>
@@ -105,11 +281,314 @@ export function Stage2IslTab({ refreshSignal }: { refreshSignal: number }) {
           Stage 2 Indian Sign Language
         </h1>
         <p className="text-sm text-[#122620]/74 mt-3 leading-relaxed max-w-3xl">
-          Stage 2 candidate labels represent a vocabulary collection plan rather than verified
-          one-to-one universal signs. Preserve complete video sequences and validate meaning and
-          regional usage with Deaf and ISL-fluent consultants before sequence training.
+          Live 48-frame temporal BiGRU inference across 262 ISL classes using MediaPipe dual-hand
+          and 33-point pose landmarks (225 features/frame), alongside the candidate vocabulary
+          collection manifest.
         </p>
       </div>
+
+      {/* Stage 2 Live BiGRU Sequence Inference Studio */}
+      <section className="grid grid-cols-1 lg:grid-cols-[320px_1fr] gap-6 items-start">
+        <aside className="glass-surface rounded-sm p-6 space-y-5">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-[#122620]">Stage 2 BiGRU Engine</h2>
+            <button
+              type="button"
+              onClick={onRefreshOnnxStatus}
+              className="text-[11px] font-medium text-[#122620]/65 hover:text-[#122620] underline underline-offset-2 cursor-pointer"
+            >
+              Recheck
+            </button>
+          </div>
+
+          <div className="space-y-1.5">
+            {(
+              [
+                {
+                  id: 'onnx-web' as Stage2Engine,
+                  label: 'ONNX BiGRU · Browser',
+                  ready: Boolean(browserOnnxStatus?.stage2.ready),
+                  sub: browserOnnxStatus?.stage2.ready ? 'ort-web · ready' : 'weights missing',
+                },
+                {
+                  id: 'onnx-node' as Stage2Engine,
+                  label: 'ONNX BiGRU · Node API',
+                  ready: Boolean(nodeOnnxStatus?.stage2.ready),
+                  sub: nodeOnnxStatus?.stage2.ready ? 'ort-node · ready' : 'weights missing',
+                },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => {
+                  setEngine(opt.id);
+                  setStage2Error(null);
+                }}
+                className={`w-full flex items-center justify-between px-2.5 py-2 rounded-[2px] border text-left transition-colors cursor-pointer ${
+                  engine === opt.id
+                    ? 'bg-[#122620] text-[#EFECE6] border-[#122620]'
+                    : 'bg-[#EFECE6]/55 text-[#122620] border-[#122620]/15 hover:border-[#122620]/40'
+                }`}
+              >
+                <span className="font-medium text-xs">{opt.label}</span>
+                <span
+                  className={`text-[10px] font-mono ${
+                    engine === opt.id
+                      ? 'text-[#EFECE6]/80'
+                      : opt.ready
+                        ? 'text-[#122620]/65'
+                        : 'text-[#C84322]'
+                  }`}
+                >
+                  {opt.sub}
+                </span>
+              </button>
+            ))}
+          </div>
+
+          <div className="pt-4 border-t border-[#122620]/12 text-xs text-[#122620]/70 space-y-1.5">
+            <div className="flex justify-between">
+              <span>Sequence window</span>
+              <span className="font-mono tabular-nums text-[#122620]">
+                {bufferFrames.length} / {STAGE2_MAX_FRAMES} frames
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span>Features / frame</span>
+              <span className="font-mono tabular-nums text-[#122620]">225 (L+R+Pose)</span>
+            </div>
+            <div className="flex justify-between">
+              <span>Top-1 / Top-5 test acc</span>
+              <span className="font-mono tabular-nums text-[#122620]">
+                {(((activeOnnxSlot?.testTop1Accuracy ?? 0.888) * 100)).toFixed(1)}% /{' '}
+                {(((activeOnnxSlot?.testTop5Accuracy ?? 0.9643) * 100)).toFixed(1)}%
+              </span>
+            </div>
+          </div>
+
+          <div className="pt-4 border-t border-[#122620]/12 space-y-2.5">
+            {!webcamActive ? (
+              <button
+                type="button"
+                onClick={onStartWebcam}
+                className="w-full inline-flex items-center justify-center gap-2 px-3 py-2.5 text-xs font-medium rounded-[2px] bg-[#C84322] text-[#EFECE6] hover:bg-[#AE371A] cursor-pointer"
+              >
+                <Camera className="w-3.5 h-3.5" />
+                Start Camera for Stage 2
+              </button>
+            ) : (
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCapturing((c) => !c)}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-[2px] bg-[#122620] text-[#EFECE6] hover:bg-[#1B372E] cursor-pointer"
+                >
+                  {capturing ? <Square className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+                  {capturing ? 'Pause Buf' : 'Record Buf'}
+                </button>
+                <button
+                  type="button"
+                  disabled={bufferFrames.length === 0}
+                  onClick={() => void runStage2Sequence(bufferFrames)}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-[2px] bg-[#C84322] text-[#EFECE6] hover:bg-[#AE371A] disabled:opacity-45 cursor-pointer"
+                >
+                  Classify
+                </button>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setBufferFrames([]);
+                  setStage2Pred(null);
+                }}
+                className="inline-flex items-center gap-1 text-xs font-medium text-[#122620]/70 hover:text-[#122620] cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+                Clear buffer
+              </button>
+              <label className="inline-flex items-center gap-1.5 text-xs text-[#122620]/78 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoPredict}
+                  onChange={(e) => setAutoPredict(e.target.checked)}
+                  className="accent-[#122620]"
+                />
+                Auto-classify
+              </label>
+            </div>
+
+            <label className="flex items-center justify-between text-xs text-[#122620]/78 cursor-pointer">
+              <span>Mirror camera view</span>
+              <input
+                type="checkbox"
+                checked={mirrored}
+                onChange={(e) => setMirrored(e.target.checked)}
+                className="accent-[#122620]"
+              />
+            </label>
+          </div>
+
+          {activeOnnxSlot?.error && (
+            <div className="border border-[#C84322]/35 bg-[#C84322]/6 rounded-[2px] p-3 text-[11px] text-[#C84322] leading-relaxed">
+              {activeOnnxSlot.error}
+            </div>
+          )}
+          {webcamError && (
+            <div className="text-[11px] text-[#C84322] leading-relaxed">{webcamError}</div>
+          )}
+        </aside>
+
+        <div className="space-y-5 min-w-0">
+          {stage2Error && (
+            <div className="glass-surface border-[#C84322]/40 text-[#C84322] rounded-sm px-4 py-2.5 text-xs">
+              {stage2Error}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 xl:grid-cols-[1fr_290px] gap-6 items-start">
+            <div className="relative w-full aspect-[16/10] bg-[#122620] rounded-sm border border-[#122620]/15 overflow-hidden">
+              <video ref={videoRef} playsInline muted className="hidden" />
+              <canvas
+                ref={canvasRef}
+                width={960}
+                height={600}
+                className="w-full h-full object-contain block"
+              />
+              <div className="absolute top-4 left-4 bg-[#122620]/88 backdrop-blur-sm border border-[#EFECE6]/15 rounded-[2px] px-4 py-3 text-[#EFECE6] max-w-xs">
+                <div className="text-[11px] font-mono text-[#EFECE6]/70">
+                  {webcamActive
+                    ? `Buffer ${bufferFrames.length}/${STAGE2_MAX_FRAMES} frames`
+                    : 'Camera inactive'}
+                </div>
+                <div className="text-xl font-medium tracking-tight text-[#EFECE6] mt-0.5 font-mono">
+                  {stage2Pred ? stage2Pred.predictedLabel : 'Waiting for sequence'}
+                </div>
+                <div className="text-xs font-mono tabular-nums text-[#EFECE6]/75 mt-0.5">
+                  {stage2Pred
+                    ? `${(stage2Pred.confidence * 100).toFixed(1)}% · ${stage2Pred.framesUsed}f · ${stage2Pred.inferenceMs.toFixed(1)} ms`
+                    : 'Left Hand + Right Hand + Pose (225-d)'}
+                </div>
+              </div>
+
+              <div className="absolute bottom-3 left-4 right-4 flex flex-wrap items-center gap-2 text-[11px] font-mono">
+                <span
+                  className={`px-2 py-0.5 rounded-[2px] border ${
+                    liveStage2Frame?.leftHand
+                      ? 'bg-[#122620]/85 border-[#EFECE6]/30 text-[#EFECE6]'
+                      : 'bg-[#122620]/65 border-[#EFECE6]/12 text-[#EFECE6]/50'
+                  }`}
+                >
+                  L-Hand {liveStage2Frame?.leftHand ? '21/21' : '—'}
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded-[2px] border ${
+                    liveStage2Frame?.rightHand
+                      ? 'bg-[#122620]/85 border-[#EFECE6]/30 text-[#EFECE6]'
+                      : 'bg-[#122620]/65 border-[#EFECE6]/12 text-[#EFECE6]/50'
+                  }`}
+                >
+                  R-Hand {liveStage2Frame?.rightHand ? '21/21' : '—'}
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded-[2px] border ${
+                    liveStage2Frame?.pose
+                      ? 'bg-[#122620]/85 border-[#EFECE6]/30 text-[#EFECE6]'
+                      : 'bg-[#122620]/65 border-[#EFECE6]/12 text-[#EFECE6]/50'
+                  }`}
+                >
+                  Pose {liveStage2Frame?.pose ? '33/33' : '—'}
+                </span>
+              </div>
+            </div>
+
+            <div className="glass-surface rounded-sm p-5">
+              <div className="flex items-center justify-between mb-4">
+                <h3 className="text-xs font-semibold text-[#122620]">Top-5 ISL Predictions</h3>
+                <span className="text-[11px] font-mono text-[#122620]/55">
+                  {stage2Classes.length || 262} signs
+                </span>
+              </div>
+              {stage2Pred ? (
+                <div className="space-y-3">
+                  {stage2Pred.top5.map((entry, idx) => {
+                    const pct = entry.probability * 100;
+                    const isTop = idx === 0;
+                    return (
+                      <div key={entry.label}>
+                        <div className="flex items-center justify-between text-xs mb-1">
+                          <span
+                            className={`font-mono truncate ${
+                              isTop ? 'font-semibold text-[#122620]' : 'text-[#122620]/70'
+                            }`}
+                          >
+                            {entry.label}
+                          </span>
+                          <span className="font-mono tabular-nums text-[#122620]/80 ml-2">
+                            {pct.toFixed(1)}%
+                          </span>
+                        </div>
+                        <div className="h-1.5 bg-[#122620]/10 rounded-full overflow-hidden">
+                          <div
+                            className={`h-full transition-all duration-150 ${
+                              isTop ? 'bg-[#C84322]' : 'bg-[#122620]/45'
+                            }`}
+                            style={{ width: `${Math.min(100, Math.max(0, pct))}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                  <div className="pt-2 border-t border-[#122620]/10 text-[11px] font-mono text-[#122620]/55">
+                    {stage2Pred.modelId}
+                  </div>
+                </div>
+              ) : (
+                <p className="text-xs text-[#122620]/65 leading-relaxed">
+                  Start the camera to stream 225-feature hand and pose sequences into the 48-frame
+                  BiGRU buffer, then classify continuously or manually.
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Stage 2 ONNX Vocabulary Browser (262 classes) */}
+      {stage2Classes.length > 0 && (
+        <section className="glass-surface rounded-sm p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-[#122620]">
+                Stage 2 ONNX Vocabulary ({stage2Classes.length} ISL Signs)
+              </h2>
+              <p className="text-xs text-[#122620]/62 mt-0.5">
+                Loaded from public/models/models_metadata.json
+              </p>
+            </div>
+            <input
+              type="search"
+              value={vocabFilter}
+              onChange={(e) => setVocabFilter(e.target.value)}
+              placeholder="Filter ISL signs..."
+              className="w-56 px-3 py-1.5 text-xs font-mono bg-[#EFECE6]/70 border border-[#122620]/20 rounded-[2px] focus:outline-none focus:border-[#122620]"
+            />
+          </div>
+          <div className="flex flex-wrap gap-1.5 max-h-40 overflow-y-auto pt-1">
+            {filteredVocab.map((cls) => (
+              <span
+                key={cls}
+                className="px-2 py-0.5 text-[11px] font-mono rounded-[2px] border border-[#122620]/14 bg-[#EFECE6]/60 text-[#122620]/85"
+              >
+                {cls}
+              </span>
+            ))}
+          </div>
+        </section>
+      )}
 
       {error && (
         <div className="glass-surface border-[#C84322]/40 text-[#C84322] rounded-sm px-4 py-3 text-xs">

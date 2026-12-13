@@ -1,8 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, CameraOff } from 'lucide-react';
-import { fetchModelStatusApi } from './lib/api';
-import { getHandLandmarker } from './lib/handTracker';
-import type { Landmark3D, ModelEvaluation } from './types/signbridge';
+import { fetchModelStatusApi, fetchOnnxStatusApi } from './lib/api';
+import {
+  detectStage2Landmarks,
+  getHandLandmarker,
+  getPoseLandmarker,
+  type Stage2FrameDetection,
+} from './lib/handTracker';
+import { getBrowserOnnxStatus } from './lib/onnxClient';
+import type { Landmark3D, ModelEvaluation, OnnxRuntimeStatus } from './types/signbridge';
 import { BrandLogo } from './components/BrandLogo';
 import { Preloader } from './components/Preloader';
 import { EditorialHero } from './components/EditorialHero';
@@ -25,20 +31,35 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<TabKey>('home');
   const [revealReady, setRevealReady] = useState(false);
   const [modelEvaluation, setModelEvaluation] = useState<ModelEvaluation | null>(null);
+  const [nodeOnnxStatus, setNodeOnnxStatus] = useState<OnnxRuntimeStatus | null>(null);
+  const [browserOnnxStatus, setBrowserOnnxStatus] = useState<OnnxRuntimeStatus | null>(null);
   const [datasetRefreshSignal, setDatasetRefreshSignal] = useState(0);
 
-  // Shared webcam + MediaPipe HandLandmarker state
+  // Shared webcam + MediaPipe HandLandmarker / PoseLandmarker state
   const [webcamActive, setWebcamActive] = useState(false);
   const [webcamLoading, setWebcamLoading] = useState(false);
   const [webcamError, setWebcamError] = useState<string | null>(null);
   const [videoStream, setVideoStream] = useState<MediaStream | null>(null);
   const [liveLandmarks, setLiveLandmarks] = useState<Landmark3D[] | null>(null);
+  const [liveStage2Frame, setLiveStage2Frame] = useState<Stage2FrameDetection | null>(null);
 
   const activeVideoRef = useRef<HTMLVideoElement | null>(null);
   const trackingRafRef = useRef<number>(0);
+  const activeTabRef = useRef<TabKey>(activeTab);
+  activeTabRef.current = activeTab;
+
+  const refreshOnnxStatus = useCallback(() => {
+    fetchOnnxStatusApi()
+      .then((res) => setNodeOnnxStatus(res))
+      .catch(() => {});
+    getBrowserOnnxStatus()
+      .then((res) => setBrowserOnnxStatus(res))
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
+    refreshOnnxStatus();
     fetchModelStatusApi()
       .then((evalRes) => {
         if (!cancelled) setModelEvaluation(evalRes);
@@ -57,7 +78,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [refreshOnnxStatus]);
 
   const stopWebcam = useCallback(() => {
     if (trackingRafRef.current) {
@@ -70,6 +91,7 @@ export default function App() {
     });
     setWebcamActive(false);
     setLiveLandmarks(null);
+    setLiveStage2Frame(null);
   }, []);
 
   const startWebcam = useCallback(async () => {
@@ -119,9 +141,9 @@ export default function App() {
     let lastVideoTime = -1;
 
     const runDetection = async () => {
-      let landmarker;
+      let handLandmarker;
       try {
-        landmarker = await getHandLandmarker();
+        handLandmarker = await getHandLandmarker();
       } catch (err) {
         if (!cancelled) {
           setWebcamError(
@@ -131,22 +153,49 @@ export default function App() {
         return;
       }
 
+      let poseLandmarkerPromise: ReturnType<typeof getPoseLandmarker> | null = null;
+      let poseLandmarker: Awaited<ReturnType<typeof getPoseLandmarker>> | null = null;
+
       const tick = () => {
         if (cancelled) return;
         const video = activeVideoRef.current;
         if (video && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
           lastVideoTime = video.currentTime;
           try {
-            const results = landmarker.detectForVideo(video, performance.now());
-            if (results.landmarks && results.landmarks.length > 0) {
-              const firstHand = results.landmarks[0].map((pt) => ({
-                x: pt.x,
-                y: pt.y,
-                z: pt.z,
-              }));
-              setLiveLandmarks(firstHand);
+            if (activeTabRef.current === 'stage2') {
+              if (!poseLandmarker && !poseLandmarkerPromise) {
+                poseLandmarkerPromise = getPoseLandmarker()
+                  .then((pl) => {
+                    poseLandmarker = pl;
+                    return pl;
+                  })
+                  .catch(() => {
+                    poseLandmarkerPromise = null;
+                    return null as never;
+                  });
+              }
+              if (poseLandmarker) {
+                const frame = detectStage2Landmarks(
+                  handLandmarker,
+                  poseLandmarker,
+                  video,
+                  performance.now()
+                );
+                setLiveStage2Frame(frame);
+                setLiveLandmarks(frame.rightHand ?? frame.leftHand ?? null);
+              }
             } else {
-              setLiveLandmarks(null);
+              const results = handLandmarker.detectForVideo(video, performance.now());
+              if (results.landmarks && results.landmarks.length > 0) {
+                const firstHand = results.landmarks[0].map((pt) => ({
+                  x: pt.x,
+                  y: pt.y,
+                  z: pt.z,
+                }));
+                setLiveLandmarks(firstHand);
+              } else {
+                setLiveLandmarks(null);
+              }
             }
           } catch {
             // Skip occasional frame decode race
@@ -231,7 +280,7 @@ export default function App() {
                 if (webcamActive) {
                   stopWebcam();
                 } else {
-                  if (activeTab === 'validate' || activeTab === 'stage2') {
+                  if (activeTab === 'validate') {
                     setActiveTab('live');
                   }
                   void startWebcam();
@@ -379,6 +428,9 @@ export default function App() {
               onVideoReady={handleVideoReady}
               onStartWebcam={() => void startWebcam()}
               modelEvaluation={modelEvaluation}
+              nodeOnnxStatus={nodeOnnxStatus}
+              browserOnnxStatus={browserOnnxStatus}
+              onRefreshOnnxStatus={refreshOnnxStatus}
             />
           </div>
         )}
@@ -409,7 +461,18 @@ export default function App() {
 
         {activeTab === 'stage2' && (
           <div className="max-w-[1440px] w-full mx-auto px-6 lg:px-12 py-8">
-            <Stage2IslTab refreshSignal={datasetRefreshSignal} />
+            <Stage2IslTab
+              refreshSignal={datasetRefreshSignal}
+              webcamActive={webcamActive}
+              videoStream={videoStream}
+              liveStage2Frame={liveStage2Frame}
+              webcamError={webcamError}
+              onVideoReady={handleVideoReady}
+              onStartWebcam={() => void startWebcam()}
+              nodeOnnxStatus={nodeOnnxStatus}
+              browserOnnxStatus={browserOnnxStatus}
+              onRefreshOnnxStatus={refreshOnnxStatus}
+            />
           </div>
         )}
       </main>

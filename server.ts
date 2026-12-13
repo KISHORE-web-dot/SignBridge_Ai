@@ -10,6 +10,7 @@ import {
 } from './server/ml/csvUtils.ts';
 import { loadDataset, validateDataset } from './server/ml/validateDataset.ts';
 import { RandomForestModel, trainRandomForest } from './server/ml/randomForest.ts';
+import { OnnxInferenceManager } from './server/ml/onnxInference.ts';
 import type {
   LabelInventoryItem,
   Stage2ManifestRow,
@@ -38,6 +39,7 @@ const VALID_STAGE1_LABELS = new Set([
 
 let activeModel: RandomForestModel | null = null;
 let trainingPromise: Promise<RandomForestModel> | null = null;
+const onnxManager = new OnnxInferenceManager(ROOT_DIR);
 
 async function ensureActiveModel(): Promise<RandomForestModel> {
   if (activeModel) return activeModel;
@@ -67,7 +69,8 @@ async function ensureActiveModel(): Promise<RandomForestModel> {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '4mb' }));
+  app.use('/ort', express.static(path.join(ROOT_DIR, 'node_modules', 'onnxruntime-web', 'dist')));
 
   // Health check
   app.get('/api/health', (_req, res) => {
@@ -205,8 +208,47 @@ async function startServer() {
     }
   });
 
-  // Live single-frame landmark inference (ports ml/landmark_extraction/live_prediction.py)
+  // Live single-frame landmark inference (Random Forest or Stage 1 ONNX)
   app.post('/api/predict', async (req, res) => {
+    try {
+      const { features, engine } = req.body as { features?: unknown; engine?: unknown };
+      if (
+        !Array.isArray(features) ||
+        features.length !== 63 ||
+        !features.every((v) => typeof v === 'number' && Number.isFinite(v))
+      ) {
+        res.status(400).json({ error: 'Expected 63 finite numeric landmark features.' });
+        return;
+      }
+
+      if (engine === 'onnx') {
+        const prediction = await onnxManager.predictStage1(features);
+        res.json(prediction);
+        return;
+      }
+
+      const model = await ensureActiveModel();
+      const prediction = model.predictProba(features);
+      res.json(prediction);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Inference error';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // Backend ONNX status (Stage 1 MLP + Stage 2 ISL BiGRU)
+  app.get('/api/onnx/status', async (_req, res) => {
+    try {
+      const status = await onnxManager.getStatus();
+      res.json(status);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to inspect ONNX status';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // Backend ONNX Stage 1 inference
+  app.post('/api/onnx/predict/stage1', async (req, res) => {
     try {
       const { features } = req.body as { features?: unknown };
       if (
@@ -217,12 +259,37 @@ async function startServer() {
         res.status(400).json({ error: 'Expected 63 finite numeric landmark features.' });
         return;
       }
-
-      const model = await ensureActiveModel();
-      const prediction = model.predictProba(features);
+      const prediction = await onnxManager.predictStage1(features);
       res.json(prediction);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Inference error';
+      const message = err instanceof Error ? err.message : 'Stage 1 ONNX inference error';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // Backend ONNX Stage 2 ISL sequence inference (1..48 frames of 225 features)
+  app.post('/api/onnx/predict/stage2', async (req, res) => {
+    try {
+      const { frames } = req.body as { frames?: unknown };
+      if (
+        !Array.isArray(frames) ||
+        frames.length === 0 ||
+        !frames.every(
+          (f) =>
+            Array.isArray(f) &&
+            f.length === 225 &&
+            f.every((v) => typeof v === 'number' && Number.isFinite(v))
+        )
+      ) {
+        res
+          .status(400)
+          .json({ error: 'Expected a non-empty array of 225-feature landmark frames.' });
+        return;
+      }
+      const prediction = await onnxManager.predictStage2(frames as number[][]);
+      res.json(prediction);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Stage 2 ONNX inference error';
       res.status(500).json({ error: message });
     }
   });
@@ -414,6 +481,10 @@ async function startServer() {
     // Pre-train Random Forest on real dataset asynchronously so first request is instant
     ensureActiveModel().catch((err) => {
       console.error('[SignBridge AI] Initial model training failed:', err);
+    });
+    // Initialize ONNX Runtime sessions asynchronously
+    onnxManager.ensureInitialized().catch((err) => {
+      console.error('[SignBridge AI] ONNX initialization failed:', err);
     });
   });
 }

@@ -2,13 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Play, Pause, RotateCcw, SkipForward } from 'lucide-react';
 import { fetchSamplesApi, predictApi } from '../lib/api';
 import { featuresToLandmarks, landmarksToFeatures } from '../lib/handTracker';
+import { predictStage1BrowserOnnx } from '../lib/onnxClient';
 import {
   LANDMARK_NAMES,
   STAGE1_LABELS,
   type Landmark3D,
   type ModelEvaluation,
+  type OnnxRuntimeStatus,
   type PredictionResult,
   type SampleRecord,
+  type Stage1Engine,
   type Stage1Label,
 } from '../types/signbridge';
 import { HandViewport } from './HandViewport';
@@ -26,6 +29,9 @@ interface LiveRecognitionTabProps {
   onVideoReady: (videoEl: HTMLVideoElement | null) => void;
   onStartWebcam: () => void;
   modelEvaluation: ModelEvaluation | null;
+  nodeOnnxStatus: OnnxRuntimeStatus | null;
+  browserOnnxStatus: OnnxRuntimeStatus | null;
+  onRefreshOnnxStatus: () => void;
 }
 
 export function LiveRecognitionTab({
@@ -36,10 +42,15 @@ export function LiveRecognitionTab({
   onVideoReady,
   onStartWebcam,
   modelEvaluation,
+  nodeOnnxStatus,
+  browserOnnxStatus,
+  onRefreshOnnxStatus,
 }: LiveRecognitionTabProps) {
   const [sourceMode, setSourceMode] = useState<'webcam' | 'sample'>(
     webcamActive ? 'webcam' : 'sample'
   );
+  const [engine, setEngine] = useState<Stage1Engine>('rf-node');
+  const autoSwitchedRef = useRef(false);
   const [mirrored, setMirrored] = useState(true);
   const [showIndices, setShowIndices] = useState(true);
 
@@ -101,12 +112,31 @@ export function LiveRecognitionTab({
     return null;
   }, [sourceMode, liveLandmarks, activeSample]);
 
+  // Auto-prefer browser ONNX Stage 1 MLP once its weights are verified ready
+  useEffect(() => {
+    if (autoSwitchedRef.current) return;
+    if (browserOnnxStatus?.stage1.ready) {
+      setEngine('onnx-web');
+      autoSwitchedRef.current = true;
+    } else if (nodeOnnxStatus?.stage1.ready) {
+      setEngine('onnx-node');
+      autoSwitchedRef.current = true;
+    }
+  }, [browserOnnxStatus, nodeOnnxStatus]);
+
   const runInference = useCallback(
     async (features: number[]) => {
       if (inFlightRef.current) return;
       inFlightRef.current = true;
       try {
-        const result = await predictApi(features);
+        let result: PredictionResult;
+        if (engine === 'onnx-web') {
+          result = await predictStage1BrowserOnnx(features);
+        } else if (engine === 'onnx-node') {
+          result = await predictApi(features, 'onnx');
+        } else {
+          result = await predictApi(features, 'rf');
+        }
         setLatestPrediction(result);
         setPredictError(null);
         setHistory((prev) => {
@@ -119,7 +149,7 @@ export function LiveRecognitionTab({
         inFlightRef.current = false;
       }
     },
-    [windowSize]
+    [windowSize, engine]
   );
 
   useEffect(() => {
@@ -393,30 +423,128 @@ export function LiveRecognitionTab({
             </div>
           </div>
 
-          <div className="pt-5 border-t border-[#122620]/12 text-xs text-[#122620]/68 space-y-1.5">
-            <div className="font-medium text-[#122620]">Active Classifier</div>
-            {modelEvaluation ? (
-              <>
+          <div className="pt-5 border-t border-[#122620]/12 text-xs text-[#122620]/68 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="font-semibold text-[#122620]">Inference Engine</div>
+              <button
+                type="button"
+                onClick={onRefreshOnnxStatus}
+                className="text-[11px] font-medium text-[#122620]/65 hover:text-[#122620] underline underline-offset-2 cursor-pointer"
+              >
+                Recheck
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              {(
+                [
+                  {
+                    id: 'onnx-web' as Stage1Engine,
+                    label: 'ONNX MLP · Browser',
+                    sub: browserOnnxStatus?.stage1.ready
+                      ? 'ort-web · ready'
+                      : 'weights missing',
+                    ready: Boolean(browserOnnxStatus?.stage1.ready),
+                  },
+                  {
+                    id: 'onnx-node' as Stage1Engine,
+                    label: 'ONNX MLP · Node API',
+                    sub: nodeOnnxStatus?.stage1.ready
+                      ? 'ort-node · ready'
+                      : 'weights missing',
+                    ready: Boolean(nodeOnnxStatus?.stage1.ready),
+                  },
+                  {
+                    id: 'rf-node' as Stage1Engine,
+                    label: 'Random Forest · Node',
+                    sub: modelEvaluation
+                      ? `${(modelEvaluation.accuracy * 100).toFixed(1)}% acc`
+                      : 'initializing',
+                    ready: Boolean(modelEvaluation),
+                  },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    setEngine(opt.id);
+                    setHistory([]);
+                    setPredictError(null);
+                  }}
+                  className={`w-full flex items-center justify-between px-2.5 py-2 rounded-[2px] border text-left transition-colors cursor-pointer ${
+                    engine === opt.id
+                      ? 'bg-[#122620] text-[#EFECE6] border-[#122620]'
+                      : 'bg-[#EFECE6]/55 text-[#122620] border-[#122620]/15 hover:border-[#122620]/40'
+                  }`}
+                >
+                  <span className="font-medium text-xs">{opt.label}</span>
+                  <span
+                    className={`text-[10px] font-mono ${
+                      engine === opt.id
+                        ? 'text-[#EFECE6]/80'
+                        : opt.ready
+                          ? 'text-[#122620]/65'
+                          : 'text-[#C84322]'
+                    }`}
+                  >
+                    {opt.sub}
+                  </span>
+                </button>
+              ))}
+            </div>
+
+            {(engine === 'onnx-web' || engine === 'onnx-node') && (
+              <div className="space-y-1 pt-1">
                 <div className="flex justify-between">
-                  <span>Dataset</span>
-                  <span className="font-mono text-[#122620]">{modelEvaluation.datasetKey}</span>
+                  <span>Normalization</span>
+                  <span className="font-mono text-[#122620]">wrist_0 / palm_9</span>
                 </div>
                 <div className="flex justify-between">
-                  <span>Test accuracy</span>
+                  <span>MLP test accuracy</span>
                   <span className="font-mono tabular-nums text-[#122620]">
-                    {(modelEvaluation.accuracy * 100).toFixed(2)}%
+                    {(
+                      ((engine === 'onnx-web'
+                        ? browserOnnxStatus?.stage1.testAccuracy
+                        : nodeOnnxStatus?.stage1.testAccuracy) ?? 0.9977) * 100
+                    ).toFixed(2)}
+                    %
                   </span>
                 </div>
-                <div className="flex justify-between">
-                  <span>Trees</span>
-                  <span className="font-mono tabular-nums text-[#122620]">
-                    {modelEvaluation.config.nEstimators}
-                  </span>
-                </div>
-              </>
-            ) : (
-              <div>Initializing Random Forest...</div>
+                {((engine === 'onnx-web' && browserOnnxStatus?.stage1.error) ||
+                  (engine === 'onnx-node' && nodeOnnxStatus?.stage1.error)) && (
+                  <p className="text-[11px] text-[#C84322] leading-relaxed pt-1">
+                    {engine === 'onnx-web'
+                      ? browserOnnxStatus?.stage1.error
+                      : nodeOnnxStatus?.stage1.error}
+                  </p>
+                )}
+              </div>
             )}
+
+            {engine === 'rf-node' &&
+              (modelEvaluation ? (
+                <div className="space-y-1 pt-1">
+                  <div className="flex justify-between">
+                    <span>Dataset</span>
+                    <span className="font-mono text-[#122620]">{modelEvaluation.datasetKey}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Test accuracy</span>
+                    <span className="font-mono tabular-nums text-[#122620]">
+                      {(modelEvaluation.accuracy * 100).toFixed(2)}%
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Trees</span>
+                    <span className="font-mono tabular-nums text-[#122620]">
+                      {modelEvaluation.config.nEstimators}
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div>Initializing Random Forest...</div>
+              ))}
           </div>
         </aside>
 

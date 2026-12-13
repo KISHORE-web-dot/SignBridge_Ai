@@ -84,6 +84,42 @@ export interface ModelEvaluation {
   confusionMatrix: number[][];
 }
 
+export type Stage1Engine = 'rf-node' | 'onnx-web' | 'onnx-node';
+export type Stage2Engine = 'onnx-web' | 'onnx-node';
+
+export interface OnnxModelSlotStatus {
+  ready: boolean;
+  modelFile: string;
+  externalDataFile: string;
+  externalDataPresent: boolean;
+  classesCount: number;
+  error: string | null;
+}
+
+export interface OnnxRuntimeStatus {
+  metadataLoaded: boolean;
+  stage1: OnnxModelSlotStatus & {
+    normalization: string;
+    testAccuracy: number;
+  };
+  stage2: OnnxModelSlotStatus & {
+    maxFrames: number;
+    featuresPerFrame: number;
+    landmarkOrder: string[];
+    testTop1Accuracy: number;
+    testTop5Accuracy: number;
+  };
+}
+
+export interface Stage2PredictionResult {
+  predictedLabel: string;
+  confidence: number;
+  top5: Array<{ label: string; probability: number }>;
+  framesUsed: number;
+  modelId: string;
+  inferenceMs: number;
+}
+
 export interface PredictionResult {
   predictedLabel: string;
   confidence: number;

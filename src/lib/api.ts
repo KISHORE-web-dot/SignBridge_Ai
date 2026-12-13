@@ -1,9 +1,11 @@
 import type {
   LabelInventoryItem,
   ModelEvaluation,
+  OnnxRuntimeStatus,
   PredictionResult,
   SampleRecord,
   Stage2ManifestRow,
+  Stage2PredictionResult,
   TrainRequestConfig,
   ValidationReport,
 } from '../types/signbridge';
@@ -75,11 +77,26 @@ export function trainModelApi(config: TrainRequestConfig): Promise<ModelEvaluati
   });
 }
 
-export function predictApi(features: number[]): Promise<PredictionResult> {
+export function predictApi(
+  features: number[],
+  engine: 'rf' | 'onnx' = 'rf'
+): Promise<PredictionResult> {
   return requestJson<PredictionResult>('/api/predict', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ features }),
+    body: JSON.stringify({ features, engine }),
+  });
+}
+
+export function fetchOnnxStatusApi(): Promise<OnnxRuntimeStatus> {
+  return requestJson<OnnxRuntimeStatus>('/api/onnx/status');
+}
+
+export function predictOnnxStage2Api(frames: number[][]): Promise<Stage2PredictionResult> {
+  return requestJson<Stage2PredictionResult>('/api/onnx/predict/stage2', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ frames }),
   });
 }
 
